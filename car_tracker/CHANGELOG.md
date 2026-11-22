@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.40
+- **Original Trigger Photo Preserved on Red-Zone Updates**: Kept the initial clean violation photo and bounding box captured when a vehicle first triggers a Red-Zone violation instead of replacing the entire frame during live dwell updates (preventing shots where the car has already begun moving out of frame). Periodic refreshes and final deferred Discord webhooks still re-render the updated dwell duration label (`ILLEGAL PARK … (2m 30s)`), updated `flagged_at` timestamp, and any read license plate directly onto that original photo.
+
 ## 1.0.39
 - **Settings-Only Clear Heatmap with Confirmation**: Moved **Clear Heatmap** out of the top bar into the **Settings** dialog footer with inline status feedback and a native `<dialog>` confirmation modal (`Cancel` safe-focused by default) to prevent accidental clears.
 - **Automatic Daily Heatmap Reset**: Added guaranteed daily local-midnight heatmap rollover inside the background daily maintenance loop so the cumulative heatmap always resets daily — staying aligned with the End-of-Day Summary Report when enabled and rolling over automatically at midnight (or after a restart) if the report is disabled, lacks a webhook, or fails.

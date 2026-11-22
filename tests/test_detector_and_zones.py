@@ -1148,7 +1148,7 @@ def test_app_version_parsing_and_ui_exposure(tmp_path: Path) -> None:
     assert parse_version_from_config_yaml(tmp_path / "missing.yaml") is None
 
     expected_ver = parse_version_from_config_yaml(Path("car_tracker/config.yaml"))
-    assert expected_ver == "1.0.39"
+    assert expected_ver == "1.0.40"
     get_app_version.cache_clear()
     assert get_app_version() == expected_ver
     assert HomeAssistantPublisher.APP_VERSION == expected_ver
@@ -3103,22 +3103,31 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
     initial_bytes = snap_path.read_bytes()
     assert len(posts) == 0
 
-    # Step B: car #1 remains parked at t=1150.0 (150s = 2m 30s) -> captures latest in-zone frame, still NO webhook
+    # Step B: car #1 remains parked at t=1150.0 (150s = 2m 30s) on a changed frame -> preserves original trigger photo, still NO high-res refetch & NO webhook yet
+    highres_calls_during_dwell: list[int] = []
+    orig_highres = worker._get_highres_violation_frame
+
+    def _spy_highres(fallback_frame: np.ndarray, cfg):
+        highres_calls_during_dwell.append(1)
+        return orig_highres(fallback_frame, cfg)
+
+    monkeypatch.setattr(worker, "_get_highres_violation_frame", _spy_highres)
+
     step_mid = worker.monitor.process_tracks(
-        [_make_car(1, 0.5, 0.5, w=w, h=h)],
+        [_make_car(1, 0.52, 0.52, w=w, h=h)],
         w,
         h,
         [zone],
         now_ts=1150.0,
         dwell_seconds=15.0,
-        movement_threshold=0.015,
+        movement_threshold=0.025,
         min_track_frames=1,
     )
     worker._handle_step_events(
         frame=frame_last_in_zone,
         w=w,
         h=h,
-        tracks=[_make_car(1, 0.5, 0.5, w=w, h=h)],
+        tracks=[_make_car(1, 0.52, 0.52, w=w, h=h)],
         step=step_mid,
         zones=[zone],
         counting_lines=[],
@@ -3128,8 +3137,9 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
         inferred_this_step=True,
     )
     assert len(posts) == 0
+    assert highres_calls_during_dwell == []
 
-    # Step C: car #1 moves outside zone on post-exit frames -> finalizes snapshot with t=1150.0 image & 2m 30s dwell, then sends Discord webhook
+    # Step C: car #1 moves outside zone on post-exit frames -> finalizes original trigger photo with 2m 30s dwell & final timestamp, then sends Discord webhook
     step_exit1 = worker.monitor.process_tracks(
         [_make_car(1, 0.1, 0.1, w=w, h=h)],
         w,
@@ -3181,6 +3191,7 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
 
     assert post_event.wait(timeout=2.0)
     assert len(posts) == 1
+    assert highres_calls_during_dwell == []
     post_url, post_kw = posts[0]
     assert post_url == "https://discord.com/api/webhooks/123/abc"
     assert "dwell: 2m 30s" in post_kw["data"]["content"]
@@ -3191,7 +3202,7 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
     decoded = cv2.imdecode(np.frombuffer(uploaded_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
     assert decoded is not None
     corner_px = [int(c) for c in decoded[10, 10]]
-    assert all(abs(px - exp) <= 10 for px, exp in zip(corner_px, (180, 190, 200)))
+    assert all(abs(px - exp) <= 10 for px, exp in zip(corner_px, (20, 30, 40)))
 
     viols_final = db.get_violations(limit=10)
     assert viols_final[0].dwell_seconds == 150.0

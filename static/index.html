@@ -525,7 +525,7 @@
                 <div class="field-label-row">
                   <label for="cfg-webhook_url">Alert Webhook URL</label>
                   <button type="button" class="help-tip-btn" interestfor="tip-webhook_url" popovertarget="tip-webhook_url" popovertargetaction="show" aria-label="More about Alert Webhook URL">?</button>
-                  <div id="tip-webhook_url" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Optional Discord, Slack, or custom JSON webhook URL for Red-Zone alerts (sent with the final timestamped snapshot &amp; total dwell once the vehicle leaves), instant Speeding &amp; Person alerts, and daily summary reports.</div></div>
+                  <div id="tip-webhook_url" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Optional Discord, Slack, or custom JSON webhook URL for Red-Zone alerts (sent once the vehicle leaves using the original violation photo updated with the final dwell time &amp; timestamp), instant Speeding &amp; Person alerts, and daily summary reports.</div></div>
                 </div>
                 <input id="cfg-webhook_url" type="url" name="webhook_url" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="https://discord.com/api/webhooks/... (optional)" />
               </div>

@@ -1125,17 +1125,13 @@ class StreamWorker:
         )
 
     def _refresh_violation_snapshot(self, entry: dict[str, Any], dwell_seconds: float) -> bool:
-        """Re-render the violation snapshot using the latest in-zone frame and parked dwell duration."""
-        latest_clean = entry.get("latest_clean_frame")
-        if isinstance(latest_clean, np.ndarray) and latest_clean.size > 0:
-            base_img = latest_clean.copy()
-        else:
-            clean_bytes: bytes = entry.get("clean_jpeg", b"")
-            if not clean_bytes:
-                return False
-            base_img = cv2.imdecode(np.frombuffer(clean_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if base_img is None:
-                return False
+        """Re-render the original trigger violation photo with the updated dwell duration and plate."""
+        clean_bytes: bytes = entry.get("clean_jpeg", b"")
+        if not clean_bytes:
+            return False
+        base_img = cv2.imdecode(np.frombuffer(clean_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        if base_img is None:
+            return False
 
         orig_tid = int(entry["orig_track_id"])
         statuses = {k: dict(val) for k, val in entry["track_statuses"].items()}
@@ -1391,8 +1387,6 @@ class StreamWorker:
                         "is_person": is_person_alert,
                         "snap_path": snap_path,
                         "clean_jpeg": clean_jpeg,
-                        "latest_clean_frame": clean_source.copy(),
-                        "clean_w": int(sw),
                         "tracks": v_tracks,
                         "track_statuses": v_statuses,
                         "zones": [],
@@ -1402,7 +1396,6 @@ class StreamWorker:
                         "annotation_scale": float(cfg.annotation_scale),
                         "created_ts": now_mono,
                         "last_update_ts": now_mono,
-                        "last_highres_ts": now_mono,
                         "last_rendered_dwell": round(float(v.dwell_seconds), 1),
                         "last_seen_iso": v.flagged_at,
                         "record": dict(rec_dict),
@@ -1525,64 +1518,36 @@ class StreamWorker:
                     snap_entry["last_seen_iso"] = (
                         datetime.fromtimestamp(eff_now_ts, tz=timezone.utc).astimezone().isoformat()
                     )
-                    fresh_base: np.ndarray | None = None
-                    if w >= int(snap_entry.get("clean_w", 0)):
-                        fresh_base = frame
-                    elif (
-                        should_refresh
-                        and (now_mono - float(snap_entry.get("last_highres_ts", 0.0))) >= 15.0
+                    snap_entry["annotation_scale"] = float(cfg.annotation_scale)
+                    existing_plate = str(
+                        (snap_entry.get("record") or {}).get("license_plate")
+                        or (snap_entry.get("track_statuses", {}).get(orig_tid) or {}).get(
+                            "license_plate"
+                        )
+                        or ""
+                    )
+                    if (
+                        not existing_plate
+                        and should_refresh
+                        and cfg.alpr_enabled
+                        and not snap_entry.get("is_person")
                     ):
-                        cand = self._get_highres_violation_frame(frame, cfg)
-                        snap_entry["last_highres_ts"] = now_mono
-                        if cand.shape[1] >= int(snap_entry.get("clean_w", 0)):
-                            fresh_base = cand
-
-                    if fresh_base is not None:
-                        fh, fw = fresh_base.shape[:2]
-                        snap_entry["latest_clean_frame"] = fresh_base.copy()
-                        snap_entry["clean_w"] = int(fw)
-                        scaled_t = (
-                            tracks
-                            if (fw == w and fh == h)
-                            else self._scale_tracks(tracks, w, h, fw, fh)
+                        live_bbox = next(
+                            (t.bbox_xyxy for t in tracks if int(t.track_id) == orig_tid),
+                            None,
                         )
-                        subject_tracks = [
-                            copy.deepcopy(t) for t in scaled_t if int(t.track_id) == orig_tid
-                        ]
-                        snap_entry["tracks"] = subject_tracks
-                        existing_plate = str(
-                            (snap_entry.get("record") or {}).get("license_plate")
-                            or (snap_entry.get("track_statuses", {}).get(orig_tid) or {}).get(
-                                "license_plate"
-                            )
-                            or ""
-                        )
-                        if (
-                            not existing_plate
-                            and should_refresh
-                            and cfg.alpr_enabled
-                            and not snap_entry.get("is_person")
-                        ):
-                            t_bbox = next(
-                                (t.bbox_xyxy for t in subject_tracks), None
-                            )
-                            plate, plate_conf = self.alpr.read_plate(fresh_base, t_bbox)
-                            if plate:
-                                existing_plate = plate
-                                snap_entry.setdefault("record", {})["license_plate"] = plate
-                                with self._lock:
-                                    self._last_plate = {
-                                        "plate": plate,
-                                        "confidence": plate_conf,
-                                        "updated_at": datetime.now(timezone.utc).isoformat(),
-                                    }
-                        orig_st = copy.deepcopy(step.track_statuses.get(orig_tid) or {})
-                        if existing_plate:
-                            orig_st["license_plate"] = existing_plate
-                        snap_entry["track_statuses"] = {orig_tid: orig_st}
-                        snap_entry["zones"] = []
-                        snap_entry["counting_lines"] = []
-                        snap_entry["annotation_scale"] = float(cfg.annotation_scale)
+                        plate, plate_conf = self.alpr.read_plate(frame, live_bbox)
+                        if plate:
+                            snap_entry.setdefault("record", {})["license_plate"] = plate
+                            snap_entry.setdefault("track_statuses", {}).setdefault(
+                                orig_tid, {}
+                            )["license_plate"] = plate
+                            with self._lock:
+                                self._last_plate = {
+                                    "plate": plate,
+                                    "confidence": plate_conf,
+                                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                                }
 
                 if should_refresh:
                     last_seen_iso = str(snap_entry.get("last_seen_iso") or "")

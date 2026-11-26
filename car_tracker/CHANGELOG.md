@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.41
+- **Daily Discord Forum Threads**: Added **Daily Discord Threads** (on by default) so each day's alerts group automatically into one Discord Forum thread (`Car Tracker — YYYY-MM-DD`, persisted across restarts in SQLite), automatically starting a fresh thread on each new calendar day, recreating deleted/archived threads, supporting Forum webhooks in **Test Webhook**, and falling back seamlessly to standard messages if a regular Text Channel webhook URL is used.
+- **Midnight (`00:00`) Report & Closing Summary**: Changed the default End-of-Day report time to `00:00` midnight (handling `00:00–00:14` as summarizing yesterday and flushing any active parked Red-Zone alert into that day's thread first) so the daily summary lands as the final message in the closing day's thread before resetting counts, heatmap, and violations for the new day.
+
 ## 1.0.40
 - **Original Trigger Photo Preserved on Red-Zone Updates**: Kept the initial clean violation photo and bounding box captured when a vehicle first triggers a Red-Zone violation instead of replacing the entire frame during live dwell updates (preventing shots where the car has already begun moving out of frame). Periodic refreshes and final deferred Discord webhooks still re-render the updated dwell duration label (`ILLEGAL PARK … (2m 30s)`), updated `flagged_at` timestamp, and any read license plate directly onto that original photo.
 

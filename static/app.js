@@ -2206,7 +2206,10 @@ document.getElementById("btnTestWebhook").addEventListener("click", async () => 
   const res = await fetch("api/webhook/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ webhook_url: url }),
+    body: JSON.stringify({
+      webhook_url: url,
+      discord_daily_threads: Boolean(settingsForm.elements["discord_daily_threads"]?.checked),
+    }),
   });
   const data = await res.json();
   if (data.ok) {
@@ -2231,7 +2234,10 @@ document.getElementById("btnSendDailyReport").addEventListener("click", async ()
   const res = await fetch("api/report/daily/send", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ webhook_url: url }),
+    body: JSON.stringify({
+      webhook_url: url,
+      discord_daily_threads: Boolean(settingsForm.elements["discord_daily_threads"]?.checked),
+    }),
   });
   const data = await res.json();
   if (data.ok) {
@@ -2346,8 +2352,9 @@ function formToPayload() {
     emergency_strobe_swing: Number(fd.get("emergency_strobe_swing")),
     emergency_fire_red_ratio: Number(fd.get("emergency_fire_red_ratio")),
     webhook_url: fd.get("webhook_url") || "",
+    discord_daily_threads: Boolean(settingsForm.elements["discord_daily_threads"]?.checked),
     daily_report_enabled: Boolean(settingsForm.elements["daily_report_enabled"]?.checked),
-    daily_report_time: fd.get("daily_report_time") || "23:55",
+    daily_report_time: fd.get("daily_report_time") || "00:00",
     ha_enabled: Boolean(settingsForm.elements["ha_enabled"]?.checked),
     ha_url: fd.get("ha_url") || "",
     ha_token: fd.get("ha_token") || "",

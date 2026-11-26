@@ -692,6 +692,7 @@ dialog.modal-settings {
   align-items: end;
 }
 .alerts-inline-grid > .field:first-child,
+.alerts-inline-grid > .alerts-span-full,
 .ha-inline-grid > .toggle-tile:first-child {
   grid-column: 1 / -1;
 }

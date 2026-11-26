@@ -1148,7 +1148,7 @@ def test_app_version_parsing_and_ui_exposure(tmp_path: Path) -> None:
     assert parse_version_from_config_yaml(tmp_path / "missing.yaml") is None
 
     expected_ver = parse_version_from_config_yaml(Path("car_tracker/config.yaml"))
-    assert expected_ver == "1.0.40"
+    assert expected_ver == "1.0.41"
     get_app_version.cache_clear()
     assert get_app_version() == expected_ver
     assert HomeAssistantPublisher.APP_VERSION == expected_ver
@@ -1799,9 +1799,9 @@ def test_ui_dialogs_settings_layout_and_tooltips(tmp_path: Path) -> None:
         assert "role" not in attrs
         assert "aria-modal" not in attrs
 
-    assert "static/icon.png?v=33" in collector.links
-    assert "static/styles.css?v=33" in collector.links
-    assert "static/app.js?v=33" in collector.scripts
+    assert "static/icon.png?v=34" in collector.links
+    assert "static/styles.css?v=34" in collector.links
+    assert "static/app.js?v=34" in collector.scripts
     for tip_id, btn_id in (
         ("tip-heatmap_toggle", "btnHeatmapToggle"),
         ("tip-heatmap_reset", "btnHeatmapReset"),
@@ -1902,6 +1902,7 @@ def test_ui_dialogs_settings_layout_and_tooltips(tmp_path: Path) -> None:
         "person_zone_dwell_seconds",
         "person_zone_scope",
         "webhook_url",
+        "discord_daily_threads",
         "daily_report_enabled",
         "daily_report_time",
         "ha_enabled",
@@ -3189,12 +3190,23 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
         inferred_this_step=True,
     )
 
+    import json as _json
+
+    def _discord_content(post_kw: dict) -> str:
+        data_d = post_kw.get("data") or {}
+        if data_d.get("content"):
+            return str(data_d["content"])
+        if data_d.get("payload_json"):
+            return str(_json.loads(data_d["payload_json"]).get("content") or "")
+        json_d = post_kw.get("json") or {}
+        return str(json_d.get("content") or "")
+
     assert post_event.wait(timeout=2.0)
     assert len(posts) == 1
     assert highres_calls_during_dwell == []
     post_url, post_kw = posts[0]
-    assert post_url == "https://discord.com/api/webhooks/123/abc"
-    assert "dwell: 2m 30s" in post_kw["data"]["content"]
+    assert post_url.startswith("https://discord.com/api/webhooks/123/abc")
+    assert "dwell: 2m 30s" in _discord_content(post_kw)
     uploaded_bytes = post_kw["files"]["file"][1]
     assert uploaded_bytes == snap_path.read_bytes()
     assert uploaded_bytes != initial_bytes
@@ -3246,7 +3258,7 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
     assert len(posts) == 1
     worker.stop()
     assert len(posts) == 2
-    assert "CAR #2" in posts[1][1]["data"]["content"]
+    assert "CAR #2" in _discord_content(posts[1][1])
     worker.reset_all_counts()
     assert len(posts) == 2
 
@@ -3665,12 +3677,22 @@ def test_reset_counts_and_daily_report_clear_violations_and_snapshots(
     redzone_sent = threading.Event()
     immediate_sent = threading.Event()
 
+    import json as _json_a
+
+    def _discord_content_a(kw: dict) -> str:
+        data_d = kw.get("data") or {}
+        if data_d.get("content"):
+            return str(data_d["content"])
+        if data_d.get("payload_json"):
+            return str(_json_a.loads(data_d["payload_json"]).get("content") or "")
+        return str((kw.get("json") or {}).get("content") or "")
+
     def _fake_post_a(url: str, **kwargs):
         posts_a.append((url, kwargs))
-        content = str((kwargs.get("data") or {}).get("content") or "")
+        content = _discord_content_a(kwargs)
         if "Red-Zone Violation" in content:
             redzone_sent.set()
-        if sum(1 for _, kw in posts_a if "Red-Zone Violation" not in str((kw.get("data") or {}).get("content") or "")) >= 2:
+        if sum(1 for _, kw in posts_a if "Red-Zone Violation" not in _discord_content_a(kw)) >= 2:
             immediate_sent.set()
         return SimpleNamespace(status_code=204, text="")
 
@@ -3744,7 +3766,7 @@ def test_reset_counts_and_daily_report_clear_violations_and_snapshots(
         assert redzone_sent.wait(timeout=2.0)
 
         redzone_posts = [
-            kw for _u, kw in posts_a if "Red-Zone Violation" in str((kw.get("data") or {}).get("content") or "")
+            kw for _u, kw in posts_a if "Red-Zone Violation" in _discord_content_a(kw)
         ]
         assert len(redzone_posts) == 1
         assert redzone_posts[0]["files"]["file"][1].startswith(b"\xff\xd8")
@@ -3945,6 +3967,267 @@ def test_daily_heatmap_rollover_and_settings_clear_confirmation(
     app_js = Path("static/app.js").read_text(encoding="utf-8")
     assert "confirmHeatmapClearModal.returnValue" in app_js
     assert 'confirmHeatmapClearModal.returnValue = ""' in app_js
+
+
+def test_discord_daily_forum_threads_and_midnight_report(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import json
+    from datetime import datetime, timedelta
+    from urllib.parse import parse_qs, urlsplit
+
+    import requests
+
+    from app.database import Database
+    from app.detector import MonitorStepResult, ViolationEvent
+    from app.stream import StreamWorker
+
+    posts: list[tuple[str, dict]] = []
+    mode = {"type": "forum", "next_tid": 9000, "fail_404_once": False}
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict | None = None, text: str = "") -> None:
+            self.status_code = status_code
+            self._body = body
+            self.text = text
+
+        def json(self) -> dict:
+            if self._body is None:
+                raise ValueError("no json body")
+            return self._body
+
+    def _fake_post(url: str, **kwargs):
+        posts.append((url, kwargs))
+        qs = parse_qs(urlsplit(url).query)
+        has_tid = "thread_id" in qs
+        has_thread_name = False
+        if kwargs.get("json") and "thread_name" in kwargs["json"]:
+            has_thread_name = True
+        elif kwargs.get("data") and kwargs["data"].get("payload_json"):
+            pj = json.loads(kwargs["data"]["payload_json"])
+            has_thread_name = "thread_name" in pj
+
+        if mode["fail_404_once"] and has_tid:
+            mode["fail_404_once"] = False
+            return _FakeResp(404, {"message": "Unknown Channel"}, '{"message": "Unknown Channel"}')
+
+        if mode["type"] == "text" and has_thread_name:
+            return _FakeResp(400, {"code": 220003}, '{"code": 220003}')
+
+        if has_thread_name and qs.get("wait") == ["true"]:
+            mode["next_tid"] += 1
+            tid = str(mode["next_tid"])
+            return _FakeResp(200, {"id": f"msg_{tid}", "channel_id": tid})
+
+        return _FakeResp(204, None, "")
+
+    monkeypatch.setattr(requests, "post", _fake_post)
+
+    # Use explicit two local consecutive days (day1 -> day2 00:01 midnight -> day2 09:00)
+    day1_local = datetime.now().astimezone().replace(hour=14, minute=10, second=0, microsecond=0)
+    day2_midnight = (day1_local + timedelta(days=1)).replace(hour=0, minute=1, second=0, microsecond=0)
+    day2_morning = (day1_local + timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0)
+    day1_str = day1_local.strftime("%Y-%m-%d")
+    day2_str = day2_midnight.strftime("%Y-%m-%d")
+
+    settings = Settings(
+        data_dir=str(tmp_path / "data"),
+        alpr_enabled=False,
+        ha_enabled=False,
+        webhook_url="https://discord.com/api/webhooks/777/tok",
+        discord_daily_threads=True,
+        daily_report_enabled=True,
+        daily_report_time="00:00",
+        dwell_seconds=15.0,
+        min_track_frames=1,
+    )
+    app = create_app(settings=settings, start_worker=False)
+    with TestClient(app) as client:
+        db: Database = app.state.db
+        worker: StreamWorker = app.state.worker
+        assert worker.config.daily_report_time == "00:00"
+        assert worker.config.discord_daily_threads is True
+
+        # 1. Afternoon on Day 1 must NOT prematurely fire midnight report
+        w, h = 640, 360
+        frame = np.full((h, w, 3), (60, 70, 80), dtype=np.uint8)
+        early_chk = worker._check_daily_maintenance(now_local=day1_local)
+        assert early_chk["report_sent"] is False
+
+        # 2. First alert on Day 1 (speeding with JPEG) creates Forum thread via ?wait=true + payload_json.thread_name
+        snap1 = worker.snapshots_dir / "speeding_d1_1.jpg"
+        snap1.write_bytes(b"\xff\xd8\xff\xd9")
+        worker._dispatch_webhook(
+            worker.config.webhook_url,
+            {
+                "id": 1,
+                "track_id": 10,
+                "zone_id": "speeding",
+                "zone_name": "Speeding 35.0 mph (limit 25 mph)",
+                "vehicle_class": "car",
+                "flagged_at": day1_local.isoformat(),
+                "dwell_seconds": 35.0,
+            },
+            snap1,
+            synchronous=True,
+        )
+        assert len(posts) == 1
+        u0, kw0 = posts[0]
+        assert "wait=true" in u0
+        assert "thread_id=" not in u0
+        pj0 = json.loads(kw0["data"]["payload_json"])
+        assert pj0["thread_name"] == f"Car Tracker — {day1_str}"
+        assert "Speeding Alert" in pj0["content"]
+        assert kw0["files"]["file"][0] == "speeding_d1_1.jpg"
+        saved_meta = json.loads(db.get_meta("discord_daily_thread") or "{}")
+        assert saved_meta["date"] == day1_str
+        assert saved_meta["thread_id"] == "9001"
+
+        # 3. Second alert on Day 1 (even from a fresh restarted worker) appends to existing thread_id=9001
+        worker_restarted = StreamWorker(settings=settings, db=db)
+        snap2 = worker_restarted.snapshots_dir / "person_d1_2.jpg"
+        snap2.write_bytes(b"\xff\xd8\xff\xd9")
+        worker_restarted._dispatch_webhook(
+            worker_restarted.config.webhook_url,
+            {
+                "id": 2,
+                "track_id": 11,
+                "zone_id": "person_zone_1",
+                "zone_name": "Porch",
+                "vehicle_class": "person",
+                "flagged_at": day1_local.isoformat(),
+                "dwell_seconds": 8.0,
+            },
+            snap2,
+            synchronous=True,
+        )
+        assert len(posts) == 2
+        u1, kw1 = posts[1]
+        assert "thread_id=9001" in u1
+        assert "payload_json" not in kw1
+        assert "After-Hours Person Alert" in kw1["data"]["content"]
+
+        # 4. Parked Red-Zone vehicle on Day 1 + midnight (00:01 on Day 2) flushes parked alert INTO Day 1 thread (9001),
+        #    then posts Daily Report as the LAST message inside Day 1 thread (9001), and clears DB + heatmap
+        zone = ZoneModel(
+            id="z1",
+            name="Fire Lane",
+            points=[[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]],
+            enabled=True,
+        )
+        db.replace_zones([zone])
+        worker_restarted.hotspot.reset(started_at=day1_local.isoformat())
+        worker_restarted.monitor.process_tracks(
+            [_make_car(5, 0.5, 0.5, w=w, h=h)],
+            w,
+            h,
+            [zone],
+            now_ts=100.0,
+            dwell_seconds=15.0,
+            movement_threshold=0.015,
+            min_track_frames=1,
+        )
+        step_v = worker_restarted.monitor.process_tracks(
+            [_make_car(5, 0.5, 0.5, w=w, h=h)],
+            w,
+            h,
+            [zone],
+            now_ts=116.0,
+            dwell_seconds=15.0,
+            movement_threshold=0.015,
+            min_track_frames=1,
+        )
+        step_v.new_violations[0].flagged_at = day1_local.isoformat()
+        worker_restarted._handle_step_events(
+            frame=frame,
+            w=w,
+            h=h,
+            tracks=[_make_car(5, 0.5, 0.5, w=w, h=h)],
+            step=step_v,
+            zones=[zone],
+            counting_lines=[],
+            cfg=worker_restarted.config,
+            speeding_events=[],
+            now_ts=116.0,
+            inferred_this_step=True,
+        )
+        db.increment_stats(unique_cars=2, total_cars=6, now=day1_local)
+        assert len(posts) == 2
+
+        mid_res = worker_restarted._check_daily_maintenance(now_local=day2_midnight)
+        assert mid_res == {"report_sent": True, "heatmap_rollover": False}
+        assert len(posts) == 4
+        # Message 3 (index 2): flushed Red-Zone alert in Day 1's thread 9001
+        u2, kw2 = posts[2]
+        assert "thread_id=9001" in u2
+        assert "Red-Zone Violation" in kw2["data"]["content"]
+        # Message 4 (index 3): closing Daily Summary Report for Day 1 in Day 1's thread 9001
+        u3, kw3 = posts[3]
+        assert "thread_id=9001" in u3
+        assert f"Daily Car Tracker Report — {day1_str}" in kw3["json"]["content"]
+        assert db.get_meta("last_daily_report_date") == day1_str
+        assert client.get("/api/violations").json() == []
+        assert client.get("/api/stats").json()["total_cars"] == 0
+
+        # 5. Next alert on Day 2 morning starts a brand-new thread (9002) titled with day2_str
+        snap3 = worker_restarted.snapshots_dir / "speeding_d2_1.jpg"
+        snap3.write_bytes(b"\xff\xd8\xff\xd9")
+        worker_restarted._dispatch_webhook(
+            worker_restarted.config.webhook_url,
+            {
+                "id": 3,
+                "track_id": 20,
+                "zone_id": "speeding",
+                "zone_name": "Speeding 31.0 mph (limit 25 mph)",
+                "vehicle_class": "car",
+                "flagged_at": day2_morning.isoformat(),
+                "dwell_seconds": 31.0,
+            },
+            snap3,
+            synchronous=True,
+        )
+        assert len(posts) == 5
+        u4, kw4 = posts[4]
+        assert "wait=true" in u4
+        pj4 = json.loads(kw4["data"]["payload_json"])
+        assert pj4["thread_name"] == f"Car Tracker — {day2_str}"
+
+        # 6. Deleted/archived cached thread (HTTP 404) automatically recovers by creating a replacement thread (9003)
+        mode["fail_404_once"] = True
+        worker_restarted._dispatch_webhook(
+            worker_restarted.config.webhook_url,
+            {
+                "id": 4,
+                "track_id": 21,
+                "zone_id": "speeding",
+                "zone_name": "Speeding 29.0 mph (limit 25 mph)",
+                "vehicle_class": "car",
+                "flagged_at": day2_morning.isoformat(),
+                "dwell_seconds": 29.0,
+            },
+            snap3,
+            synchronous=True,
+        )
+        assert len(posts) == 7
+        assert "thread_id=9002" in posts[5][0]
+        assert "wait=true" in posts[6][0]
+        assert json.loads(db.get_meta("discord_daily_thread"))["thread_id"] == "9003"
+
+        # 7. Standard Text Channel webhook (returns HTTP 400 on thread_name) gracefully falls back to plain message
+        mode["type"] = "text"
+        test_res = client.post(
+            "/api/webhook/test",
+            json={
+                "webhook_url": "https://discord.com/api/webhooks/888/textchan",
+                "discord_daily_threads": True,
+            },
+        )
+        assert test_res.status_code == 200
+        assert test_res.json()["ok"] is True
+        assert posts[-1][0] == "https://discord.com/api/webhooks/888/textchan"
+        assert "Test Alert" in posts[-1][1]["json"]["content"]
+        assert "thread_name" not in posts[-1][1]["json"]
+
 
 
 

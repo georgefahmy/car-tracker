@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Car Tracker & Red-Zone Monitor</title>
-  <link rel="icon" type="image/png" href="static/icon.png?v=33" />
-  <link rel="stylesheet" href="static/styles.css?v=33" />
+  <link rel="icon" type="image/png" href="static/icon.png?v=34" />
+  <link rel="stylesheet" href="static/styles.css?v=34" />
 </head>
 <body>
   <header class="topbar">
@@ -541,9 +541,17 @@
                 <div class="field-label-row">
                   <label for="cfg-daily_report_time">Report Time (24h)</label>
                   <button type="button" class="help-tip-btn" interestfor="tip-daily_report_time" popovertarget="tip-daily_report_time" popovertargetaction="show" aria-label="More about Daily Report Time">?</button>
-                  <div id="tip-daily_report_time" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Local 24-hour clock time (e.g. 23:55) when the automated End-of-Day Summary Report is sent and daily counters, heatmap, and violations reset.</div></div>
+                  <div id="tip-daily_report_time" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Local 24-hour clock time (e.g. 00:00 for midnight or 23:55) when the automated End-of-Day Summary Report is sent as the final message in that day's thread and daily counters, heatmap, and violations reset.</div></div>
                 </div>
                 <input id="cfg-daily_report_time" type="time" name="daily_report_time" />
+              </div>
+              <div class="toggle-tile alerts-span-full">
+                <div class="toggle-head">
+                  <input id="cfg-discord_daily_threads" type="checkbox" name="discord_daily_threads" />
+                  <label for="cfg-discord_daily_threads">Daily Discord Threads</label>
+                  <button type="button" class="help-tip-btn" interestfor="tip-discord_daily_threads" popovertarget="tip-discord_daily_threads" popovertargetaction="show" aria-label="More about Daily Discord Threads">?</button>
+                  <div id="tip-discord_daily_threads" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Groups each day's alerts into one Discord Forum thread (Car Tracker — YYYY-MM-DD), posts the daily report as the final message, and starts a new thread the next day. Requires a Discord Forum channel webhook URL; automatically falls back to standard messages on regular text channels.</div></div>
+                </div>
               </div>
             </div>
           </section>
@@ -651,6 +659,6 @@
     </form>
   </dialog>
 
-  <script src="static/app.js?v=33"></script>
+  <script src="static/app.js?v=34"></script>
 </body>
 </html>

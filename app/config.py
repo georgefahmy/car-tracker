@@ -56,8 +56,9 @@ class Settings(BaseSettings):
         "person_zones_or_frame"
     )
     webhook_url: str = ""
+    discord_daily_threads: bool = True
     daily_report_enabled: bool = True
-    daily_report_time: str = "23:55"
+    daily_report_time: str = "00:00"
     ha_enabled: bool = True
     ha_url: str = ""
     ha_token: str = ""
@@ -120,8 +121,9 @@ class RuntimeConfig(BaseModel):
         "person_zones_or_frame"
     )
     webhook_url: str = ""
+    discord_daily_threads: bool = True
     daily_report_enabled: bool = True
-    daily_report_time: str = "23:55"
+    daily_report_time: str = "00:00"
     ha_enabled: bool = True
     ha_url: str = ""
     ha_token: str = ""
@@ -165,6 +167,7 @@ class RuntimeConfig(BaseModel):
             person_zone_dwell_seconds=s.person_zone_dwell_seconds,
             person_zone_scope=s.person_zone_scope,
             webhook_url=s.webhook_url,
+            discord_daily_threads=s.discord_daily_threads,
             daily_report_enabled=s.daily_report_enabled,
             daily_report_time=s.daily_report_time,
             ha_enabled=s.ha_enabled,

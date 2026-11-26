@@ -46,6 +46,7 @@ class StreamTestPayload(BaseModel):
 
 class WebhookTestPayload(BaseModel):
     webhook_url: str | None = None
+    discord_daily_threads: bool | None = None
 
 
 class HaTestPayload(BaseModel):
@@ -248,30 +249,17 @@ def create_app(settings: Settings | None = None, start_worker: bool = True) -> F
     @app.post("/api/webhook/test")
     async def test_webhook(payload: WebhookTestPayload) -> dict:
         url = (payload.webhook_url if payload.webhook_url is not None else worker.config.webhook_url).strip()
-        if not url:
-            return {"ok": False, "error": "Enter a webhook URL first."}
-
-        def _send_test() -> dict:
-            import requests
-
-            msg = "🚨 Car Tracker Test Alert: Your red-zone violation webhook is configured and working!"
-            try:
-                if "discord.com/api/webhooks" in url:
-                    r = requests.post(url, json={"content": msg}, timeout=8)
-                else:
-                    r = requests.post(url, json={"text": msg, "content": msg, "test": True}, timeout=8)
-                if 200 <= r.status_code < 300:
-                    return {"ok": True, "status_code": r.status_code}
-                return {"ok": False, "error": f"HTTP {r.status_code}: {r.text[:160]}"}
-            except Exception as exc:
-                return {"ok": False, "error": str(exc)}
-
-        return await asyncio.to_thread(_send_test)
+        return await asyncio.to_thread(
+            worker.send_test_webhook,
+            url,
+            use_threads=payload.discord_daily_threads,
+        )
 
     @app.post("/api/report/daily/send")
     async def send_daily_report_now(payload: WebhookTestPayload | None = None) -> dict:
         url = payload.webhook_url if payload and payload.webhook_url is not None else None
-        return await asyncio.to_thread(worker.send_daily_report, url)
+        use_threads = payload.discord_daily_threads if payload is not None else None
+        return await asyncio.to_thread(worker.send_daily_report, url, use_threads=use_threads)
 
     @app.post("/api/heatmap/toggle")
     async def toggle_heatmap(enabled: bool | None = None, mode: str | None = None) -> dict:

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import inspect
+import json
 import os
 import re
 import shutil
@@ -12,6 +14,7 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import cv2
 import numpy as np
@@ -395,6 +398,7 @@ class StreamWorker:
             db.save_config(self.config.model_dump())
 
         self._lock = threading.Lock()
+        self._discord_thread_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._reconnect_event = threading.Event()
         self._config_wake_event = threading.Event()
@@ -1186,6 +1190,7 @@ class StreamWorker:
         dwell_seconds: float | None = None,
         *,
         synchronous_webhook: bool = False,
+        date_str: str | None = None,
     ) -> None:
         final_dwell = round(
             float(
@@ -1233,14 +1238,19 @@ class StreamWorker:
                     rec_payload,
                     snap_entry["snap_path"],
                     synchronous=synchronous_webhook,
+                    date_str=date_str,
                 )
 
-    def _flush_pending_violation_webhooks(self, *, synchronous: bool = False) -> None:
+    def _flush_pending_violation_webhooks(
+        self, *, synchronous: bool = False, date_str: str | None = None
+    ) -> None:
         with self._lock:
             pending_entries = list(self._active_violation_snaps.values())
             self._active_violation_snaps.clear()
         for entry in pending_entries:
-            self._finalize_violation_snap_entry(entry, synchronous_webhook=synchronous)
+            self._finalize_violation_snap_entry(
+                entry, synchronous_webhook=synchronous, date_str=date_str
+            )
 
     def _render_preview_jpeg(
         self,
@@ -1860,6 +1870,140 @@ class StreamWorker:
             self._stream_status = status
             self._last_error = error
 
+    @staticmethod
+    def _is_discord_webhook_url(url: str) -> bool:
+        low = str(url or "").lower()
+        return "discord.com/api/webhooks" in low or "discordapp.com/api/webhooks" in low
+
+    @staticmethod
+    def _append_url_params(url: str, extra: dict[str, str]) -> str:
+        parts = urlsplit(url)
+        pairs = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k not in extra]
+        for k, v in extra.items():
+            pairs.append((k, v))
+        return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(pairs), parts.fragment))
+
+    @staticmethod
+    def _url_has_query_param(url: str, key: str) -> bool:
+        return any(k == key for k, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True))
+
+    @staticmethod
+    def _webhook_base_key(url: str) -> str:
+        parts = urlsplit(url.strip())
+        canonical = f"{parts.scheme.lower()}://{parts.netloc.lower()}{parts.path}"
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+    def _post_discord_webhook(
+        self,
+        url: str,
+        content: str,
+        *,
+        file_tuple: tuple[str, bytes, str] | None = None,
+        date_str: str | None = None,
+        use_threads: bool | None = None,
+        timeout: float = 8.0,
+    ) -> Any:
+        import requests
+
+        def _post_plain(target_url: str) -> Any:
+            if file_tuple is not None:
+                return requests.post(
+                    target_url,
+                    data={"content": content},
+                    files={"file": file_tuple},
+                    timeout=timeout,
+                )
+            return requests.post(target_url, json={"content": content}, timeout=timeout)
+
+        eff_threads = (
+            self.config.discord_daily_threads if use_threads is None else bool(use_threads)
+        ) and not self._url_has_query_param(url, "thread_id")
+        if not eff_threads:
+            return _post_plain(url)
+
+        day_str = date_str or datetime.now().astimezone().strftime("%Y-%m-%d")
+        wh_key = self._webhook_base_key(url)
+        thread_title = f"Car Tracker — {day_str}"
+
+        with self._discord_thread_lock:
+            saved_tid = ""
+            raw_meta = self.db.get_meta("discord_daily_thread")
+            if raw_meta:
+                try:
+                    meta = json.loads(raw_meta)
+                    if (
+                        isinstance(meta, dict)
+                        and meta.get("date") == day_str
+                        and meta.get("webhook_key") == wh_key
+                        and meta.get("thread_id")
+                    ):
+                        saved_tid = str(meta["thread_id"])
+                except Exception:
+                    saved_tid = ""
+
+            if saved_tid:
+                resp = _post_plain(self._append_url_params(url, {"thread_id": saved_tid}))
+                if 200 <= resp.status_code < 300:
+                    return resp
+                if resp.status_code not in (400, 404):
+                    return resp
+                self.db.set_meta("discord_daily_thread", "")
+
+            create_url = self._append_url_params(url, {"wait": "true"})
+            if file_tuple is not None:
+                resp = requests.post(
+                    create_url,
+                    data={"payload_json": json.dumps({"content": content, "thread_name": thread_title})},
+                    files={"file": file_tuple},
+                    timeout=timeout,
+                )
+            else:
+                resp = requests.post(
+                    create_url,
+                    json={"content": content, "thread_name": thread_title},
+                    timeout=timeout,
+                )
+
+            if 200 <= resp.status_code < 300:
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = None
+                if isinstance(body, dict):
+                    new_tid = str(body.get("channel_id") or body.get("id") or "").strip()
+                    if new_tid:
+                        self.db.set_meta(
+                            "discord_daily_thread",
+                            json.dumps({"date": day_str, "thread_id": new_tid, "webhook_key": wh_key}),
+                        )
+                return resp
+
+            # Standard Discord text channels reject thread_name with HTTP 400; fall back gracefully
+            if resp.status_code == 400:
+                return _post_plain(url)
+            return resp
+
+    def send_test_webhook(
+        self, webhook_url: str | None = None, *, use_threads: bool | None = None
+    ) -> dict[str, Any]:
+        import requests
+
+        url = (webhook_url if webhook_url is not None else self.config.webhook_url).strip()
+        if not url:
+            return {"ok": False, "error": "Enter a webhook URL first."}
+
+        msg = "🚨 Car Tracker Test Alert: Your red-zone violation webhook is configured and working!"
+        try:
+            if self._is_discord_webhook_url(url):
+                r = self._post_discord_webhook(url, msg, use_threads=use_threads, timeout=8.0)
+            else:
+                r = requests.post(url, json={"text": msg, "content": msg, "test": True}, timeout=8)
+            if 200 <= r.status_code < 300:
+                return {"ok": True, "status_code": r.status_code}
+            return {"ok": False, "error": f"HTTP {r.status_code}: {r.text[:160]}"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
     def _dispatch_webhook(
         self,
         url: str,
@@ -1867,13 +2011,20 @@ class StreamWorker:
         snap_path: Path,
         *,
         synchronous: bool = False,
+        date_str: str | None = None,
     ) -> None:
+        is_discord = self._is_discord_webhook_url(url)
         jpg_bytes: bytes | None = None
-        if "discord.com/api/webhooks" in url and snap_path.exists():
+        if is_discord and snap_path.exists():
             try:
                 jpg_bytes = snap_path.read_bytes()
             except OSError:
                 jpg_bytes = None
+        day_str = (
+            date_str
+            or self._iso_to_local_date(record.get("flagged_at"))
+            or datetime.now().astimezone().strftime("%Y-%m-%d")
+        )
 
         def _send() -> None:
             try:
@@ -1899,12 +2050,14 @@ class StreamWorker:
                     )
                 if record.get("license_plate"):
                     msg = f"{msg} • 🪪 Plate: **{record['license_plate']}**"
-                if "discord.com/api/webhooks" in url and jpg_bytes is not None:
-                    requests.post(
+                if is_discord:
+                    file_tuple = (snap_path.name, jpg_bytes, "image/jpeg") if jpg_bytes is not None else None
+                    self._post_discord_webhook(
                         url,
-                        data={"content": msg},
-                        files={"file": (snap_path.name, jpg_bytes, "image/jpeg")},
-                        timeout=8,
+                        msg,
+                        file_tuple=file_tuple,
+                        date_str=day_str,
+                        timeout=8.0,
                     )
                 else:
                     requests.post(url, json={"text": msg, "content": msg, "violation": record}, timeout=8)
@@ -1972,6 +2125,7 @@ class StreamWorker:
         date_str: str | None = None,
         reset_after: bool = True,
         started_at: str | None = None,
+        use_threads: bool | None = None,
     ) -> dict[str, Any]:
         import requests
 
@@ -1979,15 +2133,28 @@ class StreamWorker:
         if not url:
             return {"ok": False, "error": "Webhook URL is empty."}
 
-        summary = self.db.get_daily_summary(date_str=date_str)
+        report_date = date_str or datetime.now().astimezone().strftime("%Y-%m-%d")
+        if reset_after:
+            # Flush any active in-zone alert into today's thread before posting the closing summary
+            self._flush_pending_violation_webhooks(synchronous=True, date_str=report_date)
+
+        summary = self.db.get_daily_summary(date_str=report_date)
         msg = self.build_daily_report_message(summary)
-        payload = (
-            {"content": msg}
-            if "discord.com/api/webhooks" in url
-            else {"text": msg, "content": msg, "daily_report": summary}
-        )
         try:
-            resp = requests.post(url, json=payload, timeout=10)
+            if self._is_discord_webhook_url(url):
+                resp = self._post_discord_webhook(
+                    url,
+                    msg,
+                    date_str=report_date,
+                    use_threads=use_threads,
+                    timeout=10.0,
+                )
+            else:
+                resp = requests.post(
+                    url,
+                    json={"text": msg, "content": msg, "daily_report": summary},
+                    timeout=10,
+                )
             if 200 <= resp.status_code < 300:
                 if reset_after:
                     self.reset_all_counts(started_at=started_at)
@@ -2029,16 +2196,22 @@ class StreamWorker:
 
         last_sent = self.db.get_meta("last_daily_report_date")
         if cfg.daily_report_enabled and cfg.webhook_url.strip():
-            target_hhmm = (cfg.daily_report_time or "23:55").strip()
-            if now_hhmm >= target_hhmm and last_sent != today_str:
+            target_hhmm = (cfg.daily_report_time or "00:00").strip()
+            if target_hhmm == "00:00":
+                report_date = yesterday_str
+                report_due = ("00:00" <= now_hhmm < "00:15") and (last_sent != report_date)
+            else:
+                report_date = today_str
+                report_due = (now_hhmm >= target_hhmm) and (last_sent != report_date)
+            if report_due:
                 res = self.send_daily_report(
                     webhook_url=cfg.webhook_url,
-                    date_str=today_str,
+                    date_str=report_date,
                     started_at=now_utc_iso,
                 )
                 if res.get("ok"):
-                    self.db.set_meta("last_daily_report_date", today_str)
-                    last_sent = today_str
+                    self.db.set_meta("last_daily_report_date", report_date)
+                    last_sent = report_date
                     report_sent = True
 
         # Guaranteed daily heatmap rollover when daily report is disabled, lacks a webhook,

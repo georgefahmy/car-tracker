@@ -1148,7 +1148,7 @@ def test_app_version_parsing_and_ui_exposure(tmp_path: Path) -> None:
     assert parse_version_from_config_yaml(tmp_path / "missing.yaml") is None
 
     expected_ver = parse_version_from_config_yaml(Path("car_tracker/config.yaml"))
-    assert expected_ver == "1.0.41"
+    assert expected_ver == "1.0.42"
     get_app_version.cache_clear()
     assert get_app_version() == expected_ver
     assert HomeAssistantPublisher.APP_VERSION == expected_ver
@@ -4227,6 +4227,420 @@ def test_discord_daily_forum_threads_and_midnight_report(
         assert posts[-1][0] == "https://discord.com/api/webhooks/888/textchan"
         assert "Test Alert" in posts[-1][1]["json"]["content"]
         assert "thread_name" not in posts[-1][1]["json"]
+
+
+def test_stream_timeouts_and_stall_watchdog_recovery(tmp_path: Path, monkeypatch) -> None:
+    import sys
+    import threading
+    import time
+
+    import cv2
+
+    import app.stream as stream_mod
+    from app.config import RuntimeConfig, Settings
+    from app.database import Database
+    from app.stream import StreamWorker, _FFmpegVAAPICapture, _open_cv_capture
+
+    # 1. _FFmpegVAAPICapture._build_cmd() sets protocol-appropriate FFmpeg I/O timeouts
+    rtsp_cap = _FFmpegVAAPICapture("rtsp://user:pass@192.168.1.10:554/h264Preview_01_main", read_timeout=12.0)
+    rtsp_cmd, _ = rtsp_cap._build_cmd()
+    assert "-rtsp_transport" in rtsp_cmd
+    assert rtsp_cmd[rtsp_cmd.index("-rtsp_transport") + 1] == "tcp"
+    assert "-timeout" in rtsp_cmd
+    assert rtsp_cmd[rtsp_cmd.index("-timeout") + 1] == "12000000"
+    assert "-rw_timeout" not in rtsp_cmd
+
+    rtmp_cap = _FFmpegVAAPICapture("rtmp://192.168.1.10:1935/bcs/channel0_main.bcs", read_timeout=9.0)
+    rtmp_cmd, _ = rtmp_cap._build_cmd()
+    assert "-rw_timeout" in rtmp_cmd
+    assert rtmp_cmd[rtmp_cmd.index("-rw_timeout") + 1] == "9000000"
+    assert "-timeout" not in rtmp_cmd  # Never pass -timeout to rtmp:// (implies -rtmp_listen 1)
+
+    # 2. _FFmpegVAAPICapture read timeout on mid-stream stall & open() timeout before first frame
+    stall_mid_script = (
+        "import sys, time; "
+        "sys.stderr.write('Stream #0:0: Video: h264, vaapi_vld, 32x24, 15 fps\\n'); "
+        "sys.stderr.flush(); "
+        "sys.stdout.buffer.write(bytes([42]) * (32 * 24 * 3)); "
+        "sys.stdout.buffer.flush(); "
+        "time.sleep(10)"
+    )
+    mid_cap = _FFmpegVAAPICapture(
+        "rtsp://example/stall_mid",
+        ffmpeg_cmd=[sys.executable, "-c", stall_mid_script],
+        read_timeout=0.5,
+    )
+    assert mid_cap.open(timeout=3.0) is True
+    assert mid_cap.grab() is True  # prefetched frame 1
+    t_start = time.monotonic()
+    assert mid_cap.grab() is False  # frame 2 stalls -> bounded read_timeout triggers
+    assert (time.monotonic() - t_start) < 2.0
+    mid_cap.release()
+    assert mid_cap.isOpened() is False
+
+    stall_open_script = (
+        "import sys, time; "
+        "sys.stderr.write('Stream #0:0: Video: h264, vaapi_vld, 32x24, 15 fps\\n'); "
+        "sys.stderr.flush(); "
+        "time.sleep(10)"
+    )
+    open_stall_cap = _FFmpegVAAPICapture(
+        "rtsp://example/stall_open",
+        ffmpeg_cmd=[sys.executable, "-c", stall_open_script],
+        read_timeout=0.5,
+    )
+    t_open = time.monotonic()
+    assert open_stall_cap.open(timeout=0.6) is False
+    assert (time.monotonic() - t_open) < 2.5
+    open_stall_cap.release()
+
+    # 3. _open_cv_capture() passes OPEN/READ timeout props for network URLs and omits for local files
+    vc_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    class _DummyVC:
+        def isOpened(self) -> bool:
+            return False
+
+        def release(self) -> None:
+            pass
+
+    def _fake_vc(*args: object, **kwargs: object) -> _DummyVC:
+        vc_calls.append((args, kwargs))
+        return _DummyVC()
+
+    monkeypatch.setattr(stream_mod.cv2, "VideoCapture", _fake_vc)
+    _open_cv_capture("rtsp://192.168.1.10/stream", is_file=False, open_timeout_ms=11000, read_timeout_ms=12000)
+    _open_cv_capture("/tmp/sample.mp4", is_file=True, open_timeout_ms=11000, read_timeout_ms=12000)
+    assert len(vc_calls) == 2
+    net_args = vc_calls[0][0]
+    assert len(net_args) == 3
+    assert net_args[2] == [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+        11000,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+        12000,
+    ]
+    file_args = vc_calls[1][0]
+    assert len(file_args) == 2
+
+    # 4. _consume_live_capture_loop sets alive=False, records error, and releases cap on exception
+    db = Database(tmp_path / "resilience.db")
+    worker = StreamWorker(
+        settings=Settings(data_dir=str(tmp_path / "resilience_data"), ha_enabled=False),
+        db=db,
+    )
+
+    class _ExplodingCap:
+        def __init__(self) -> None:
+            self.released = False
+
+        def grab(self) -> bool:
+            raise RuntimeError("socket reset unexpectedly")
+
+        def retrieve(self) -> tuple[bool, None]:
+            return (False, None)
+
+        def release(self) -> None:
+            self.released = True
+
+    exploding_cap = _ExplodingCap()
+    r_state: dict[str, object] = {"frame": None, "seq": 0, "alive": True, "error": ""}
+    worker._consume_live_capture_loop(exploding_cap, r_state, threading.Lock(), threading.Event())
+    assert r_state["alive"] is False
+    assert "socket reset unexpectedly" in str(r_state["error"])
+    assert exploding_cap.released is True
+
+    # 5. Stale-frame watchdog in _run_loop() recovers from a half-open stalled grab() and resumes inference
+    monkeypatch.setattr(StreamWorker, "STREAM_STALL_TIMEOUT_SEC", 0.35)
+    monkeypatch.setattr(StreamWorker, "STREAM_FIRST_FRAME_TIMEOUT_SEC", 0.35)
+    monkeypatch.setattr(StreamWorker, "OPENCV_OPEN_TIMEOUT_MS", 500)
+    monkeypatch.setattr(StreamWorker, "OPENCV_READ_TIMEOUT_MS", 500)
+    monkeypatch.setattr(StreamWorker, "_find_vaapi_render_node", staticmethod(lambda *a, **kw: None))
+
+    worker.update_config(
+        RuntimeConfig(
+            nvr_host="192.168.1.50",
+            nvr_user="admin",
+            nvr_pass="secret",
+            stream_mode="rtsp",
+            target_fps=10.0,
+            motion_gate_enabled=False,
+        )
+    )
+
+    infer_counts = {"calls": 0}
+    second_session_resumed = threading.Event()
+
+    class _FakeDetector:
+        backend = "pytorch"
+        requested_backend = "auto"
+        fallback_note = ""
+        model_name = "yolo26s.pt"
+        imgsz = 640
+        input_resolution_label = "640x640"
+
+        def __init__(self) -> None:
+            from app.detector import TrackStabilizer
+
+            self.stabilizer = TrackStabilizer()
+
+        def detect_and_track(self, frame, imgsz=640, conf=0.35, now_ts=None):
+            infer_counts["calls"] += 1
+            if cap_attempt["n"] >= 2 and infer_counts["calls"] >= 3:
+                second_session_resumed.set()
+            return []
+
+        def reset(self) -> None:
+            pass
+
+    fake_det = _FakeDetector()
+    monkeypatch.setattr(worker, "_ensure_detector", lambda frame_wh=None: fake_det)
+
+    cap_attempt = {"n": 0}
+    stall_gate = threading.Event()
+
+    class _StallingThenRecoveringCap:
+        def __init__(self, attempt: int) -> None:
+            self.attempt = attempt
+            self.frames = 0
+            self.released = False
+
+        def isOpened(self) -> bool:
+            return True
+
+        def set(self, prop: int, val: float) -> bool:
+            return True
+
+        def grab(self) -> bool:
+            self.frames += 1
+            if self.attempt == 1 and self.frames > 2:
+                # Simulate a half-open TCP socket where grab() hangs until release() unblocks it
+                stall_gate.wait(timeout=5.0)
+                return False
+            time.sleep(0.02)
+            return True
+
+        def retrieve(self) -> tuple[bool, np.ndarray]:
+            return (True, np.zeros((48, 64, 3), dtype=np.uint8))
+
+        def release(self) -> None:
+            self.released = True
+            if self.attempt == 1:
+                stall_gate.set()
+
+    def _open_stalling_cap(source: str, **kwargs: object) -> _StallingThenRecoveringCap:
+        cap_attempt["n"] += 1
+        return _StallingThenRecoveringCap(cap_attempt["n"])
+
+    monkeypatch.setattr(stream_mod, "_open_cv_capture", _open_stalling_cap)
+
+    worker_thread = threading.Thread(target=worker._run_loop, daemon=True)
+    worker_thread.start()
+    try:
+        assert second_session_resumed.wait(timeout=6.0) is True
+        live_state = worker.get_live_state()
+        assert live_state["reconnect_count"] >= 1
+        assert live_state["stream_status"] == "connected"
+        assert live_state["last_frame_age_sec"] is not None
+        assert cap_attempt["n"] >= 2
+    finally:
+        worker._stop_event.set()
+        worker._config_wake_event.set()
+        stall_gate.set()
+        worker_thread.join(timeout=3.0)
+
+    # 6. VA-API transient outage vs VA-API-specific failure blacklisting
+    db_va = Database(tmp_path / "vaapi_retry.db")
+    worker_va = StreamWorker(
+        settings=Settings(data_dir=str(tmp_path / "vaapi_retry_data"), ha_enabled=False),
+        db=db_va,
+    )
+    worker_va.update_config(
+        RuntimeConfig(
+            nvr_host="192.168.1.51",
+            nvr_user="admin",
+            nvr_pass="secret",
+            stream_mode="rtsp",
+            target_fps=10.0,
+            motion_gate_enabled=False,
+        )
+    )
+    monkeypatch.setattr(
+        StreamWorker, "_find_vaapi_render_node", staticmethod(lambda *a, **kw: "/dev/dri/renderD128")
+    )
+    monkeypatch.setattr(worker_va, "_ensure_detector", lambda frame_wh=None: fake_det)
+
+    va_attempts = {"n": 0}
+    va_recovered = threading.Event()
+    cv_state_plan = {"open_succeeds": False}
+
+    class _FakeVAAPICap:
+        def __init__(self, source: str, render_node: str = "", read_timeout: float = 15.0) -> None:
+            va_attempts["n"] += 1
+            self.attempt = va_attempts["n"]
+            self.frames = 0
+
+        def open(self, timeout: float = 8.0) -> bool:
+            # Attempt 1 fails because NVR is rebooting; Attempt 2 succeeds!
+            return self.attempt >= 2
+
+        def isOpened(self) -> bool:
+            return self.attempt >= 2
+
+        def grab(self) -> bool:
+            self.frames += 1
+            if self.frames >= 2:
+                va_recovered.set()
+                worker_va._stop_event.set()
+                return False
+            time.sleep(0.02)
+            return True
+
+        def retrieve(self) -> tuple[bool, np.ndarray]:
+            return (True, np.zeros((48, 64, 3), dtype=np.uint8))
+
+        def release(self) -> None:
+            pass
+
+    class _FakeFallbackCV:
+        def isOpened(self) -> bool:
+            return cv_state_plan["open_succeeds"]
+
+        def set(self, prop: int, val: float) -> bool:
+            return True
+
+        def grab(self) -> bool:
+            time.sleep(0.02)
+            return False
+
+        def retrieve(self) -> tuple[bool, None]:
+            return (False, None)
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(stream_mod, "_FFmpegVAAPICapture", _FakeVAAPICap)
+    monkeypatch.setattr(stream_mod, "_open_cv_capture", lambda *a, **kw: _FakeFallbackCV())
+
+    va_thread = threading.Thread(target=worker_va._run_loop, daemon=True)
+    va_thread.start()
+    try:
+        assert va_recovered.wait(timeout=5.0) is True
+        assert va_attempts["n"] == 2  # VA-API was NOT blacklisted when NVR was offline
+        assert worker_va._video_decode_backend == "vaapi"
+    finally:
+        worker_va._stop_event.set()
+        worker_va._config_wake_event.set()
+        va_thread.join(timeout=3.0)
+
+    # Now verify VA-API IS blacklisted when VA-API fails while OpenCV opens the same stream
+    db_va2 = Database(tmp_path / "vaapi_blacklist.db")
+    worker_va2 = StreamWorker(
+        settings=Settings(data_dir=str(tmp_path / "vaapi_blacklist_data"), ha_enabled=False),
+        db=db_va2,
+    )
+    worker_va2.update_config(
+        RuntimeConfig(
+            nvr_host="192.168.1.52",
+            nvr_user="admin",
+            nvr_pass="secret",
+            stream_mode="rtsp",
+            target_fps=10.0,
+            motion_gate_enabled=False,
+        )
+    )
+    monkeypatch.setattr(worker_va2, "_ensure_detector", lambda frame_wh=None: fake_det)
+    va_bl_attempts = {"n": 0}
+    cv_bl_attempts = {"n": 0}
+    cv_second_open = threading.Event()
+
+    class _AlwaysFailVAAPI(_FakeVAAPICap):
+        def open(self, timeout: float = 8.0) -> bool:
+            va_bl_attempts["n"] += 1
+            return False
+
+    class _OpenThenDropCV:
+        def __init__(self) -> None:
+            cv_bl_attempts["n"] += 1
+            self.idx = cv_bl_attempts["n"]
+
+        def isOpened(self) -> bool:
+            if self.idx >= 2:
+                cv_second_open.set()
+                worker_va2._stop_event.set()
+            return True
+
+        def set(self, prop: int, val: float) -> bool:
+            return True
+
+        def grab(self) -> bool:
+            return False
+
+        def retrieve(self) -> tuple[bool, None]:
+            return (False, None)
+
+        def release(self) -> None:
+            pass
+
+    monkeypatch.setattr(stream_mod, "_FFmpegVAAPICapture", _AlwaysFailVAAPI)
+    monkeypatch.setattr(stream_mod, "_open_cv_capture", lambda *a, **kw: _OpenThenDropCV())
+
+    va_bl_thread = threading.Thread(target=worker_va2._run_loop, daemon=True)
+    va_bl_thread.start()
+    try:
+        assert cv_second_open.wait(timeout=5.0) is True
+        assert va_bl_attempts["n"] == 1  # Blacklisted after OpenCV succeeded for the same source
+        assert cv_bl_attempts["n"] >= 2
+    finally:
+        worker_va2._stop_event.set()
+        worker_va2._config_wake_event.set()
+        va_bl_thread.join(timeout=3.0)
+
+    # 7. _run_http_snap_fallback() stall watchdog triggers reconnect when fetch_frame() hangs
+    db_http = Database(tmp_path / "http_stall.db")
+    worker_http = StreamWorker(
+        settings=Settings(data_dir=str(tmp_path / "http_stall_data"), ha_enabled=False),
+        db=db_http,
+    )
+    worker_http.update_config(
+        RuntimeConfig(
+            nvr_host="192.168.1.53",
+            nvr_user="admin",
+            nvr_pass="secret",
+            stream_mode="http_snap",
+            target_fps=10.0,
+        )
+    )
+    monkeypatch.setattr(StreamWorker, "HTTP_SNAP_STALL_TIMEOUT_SEC", 0.35)
+    monkeypatch.setattr(worker_http, "_ensure_detector", lambda frame_wh=None: fake_det)
+
+    http_hang = threading.Event()
+
+    class _HangingSnapClient:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.calls = 0
+
+        def fetch_frame(self) -> np.ndarray | None:
+            self.calls += 1
+            if self.calls == 1:
+                return np.zeros((48, 64, 3), dtype=np.uint8)
+            http_hang.wait(timeout=5.0)
+            return None
+
+        def close(self) -> None:
+            http_hang.set()
+
+    monkeypatch.setattr(stream_mod, "ReolinkHTTPSnapClient", _HangingSnapClient)
+    worker_http._reconnect_event.clear()
+
+    t_http = time.monotonic()
+    res_http = worker_http._run_http_snap_fallback()
+    elapsed_http = time.monotonic() - t_http
+    assert res_http is True
+    assert elapsed_http < 2.0
+    assert worker_http.get_live_state()["reconnect_count"] >= 1
+    assert worker_http.get_live_state()["stream_status"] == "reconnecting"
+
 
 
 

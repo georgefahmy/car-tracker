@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.42
+- **Automatic Recovery from Overnight Stream Freezes**: Added end-to-end FFmpeg socket timeouts (`-timeout` for RTSP, `-rw_timeout` for RTMP/HTTP), bounded `select()` pipe read timeouts in `_FFmpegVAAPICapture`, and OpenCV `CAP_PROP_OPEN_TIMEOUT_MSEC` / `CAP_PROP_READ_TIMEOUT_MSEC` network timeouts so half-open TCP connections after NVR reboots (e.g. 2:00 AM maintenance) cannot hang the capture thread forever.
+- **Stale-Frame Watchdog & Crash-Safe Worker Loops**: Added a 20-second stale-frame watchdog in both the primary RTSP/RTMP loop and HTTP Snap fallback (`reconnect_count` + `last_frame_age_sec` telemetry), `try/except/finally` guards around reader, preview, and outer worker threads, and clean subprocess termination before closing pipes on release.
+- **Transient VA-API & HTTP Snap Fallback Recovery**: Avoided permanently blacklisting VA-API hardware decode when an NVR is temporarily offline/rebooting, reset `MotionGate` on reconnect, and periodically re-probed RTSP when temporarily falling back to HTTP Snap after an active connection.
+
 ## 1.0.41
 - **Daily Discord Forum Threads**: Added **Daily Discord Threads** (on by default) so each day's alerts group automatically into one Discord Forum thread (`Car Tracker — YYYY-MM-DD`, persisted across restarts in SQLite), automatically starting a fresh thread on each new calendar day, recreating deleted/archived threads, supporting Forum webhooks in **Test Webhook**, and falling back seamlessly to standard messages if a regular Text Channel webhook URL is used.
 - **Midnight (`00:00`) Report & Closing Summary**: Changed the default End-of-Day report time to `00:00` midnight (handling `00:00–00:14` as summarizing yesterday and flushing any active parked Red-Zone alert into that day's thread first) so the daily summary lands as the final message in the closing day's thread before resetting counts, heatmap, and violations for the new day.

@@ -6,11 +6,14 @@ import inspect
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import traceback
+from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -84,7 +87,7 @@ class ReolinkHTTPSnapClient:
                 r = self._session.post(
                     f"{scheme}://{self.host}/cgi-bin/api.cgi?cmd=Login",
                     json=payload,
-                    timeout=5,
+                    timeout=(4, 5),
                     verify=False,
                 )
                 data = r.json()
@@ -110,7 +113,7 @@ class ReolinkHTTPSnapClient:
                         "rs": str(int(time.time() * 1000)),
                         "token": self.token,
                     },
-                    timeout=6,
+                    timeout=(4, 6),
                     verify=False,
                 )
                 if "image/" in r.headers.get("content-type", "").lower() or r.content[:2] == b"\xff\xd8":
@@ -125,6 +128,12 @@ class ReolinkHTTPSnapClient:
             except Exception:
                 return None
         return None
+
+    def close(self) -> None:
+        try:
+            self._session.close()
+        except Exception:
+            pass
 
 
 def resize_for_preview(frame: np.ndarray, max_width: int) -> np.ndarray:
@@ -149,10 +158,12 @@ class _FFmpegVAAPICapture:
         source: str,
         render_node: str = "/dev/dri/renderD128",
         ffmpeg_cmd: list[str] | None = None,
+        read_timeout: float = 15.0,
     ) -> None:
         self.source = source
         self.render_node = render_node
         self._custom_cmd = ffmpeg_cmd
+        self._read_timeout = max(0.5, float(read_timeout))
         self._release_lock = threading.Lock()
         self._proc: subprocess.Popen[bytes] | None = None
         self._stderr_thread: threading.Thread | None = None
@@ -164,13 +175,14 @@ class _FFmpegVAAPICapture:
         self._bufs: list[bytearray] = []
         self._buf_idx = 0
         self._has_prefetched = False
-        self._stderr_tail: list[str] = []
+        self._stderr_tail: deque[str] = deque(maxlen=30)
 
     def _build_cmd(self) -> tuple[list[str], dict[str, str]]:
         env = os.environ.copy()
         env.setdefault("LIBVA_DRIVER_NAME", "iHD")
         if self._custom_cmd is not None:
             return list(self._custom_cmd), env
+        io_timeout_us = str(max(1_000_000, int(self._read_timeout * 1_000_000)))
         cmd = [
             "ffmpeg",
             "-hide_banner",
@@ -182,8 +194,11 @@ class _FFmpegVAAPICapture:
             "-flags",
             "low_delay",
         ]
-        if self.source.lower().startswith("rtsp://"):
-            cmd.extend(["-rtsp_transport", "tcp"])
+        low_src = self.source.lower()
+        if low_src.startswith("rtsp://"):
+            cmd.extend(["-rtsp_transport", "tcp", "-timeout", io_timeout_us])
+        elif low_src.startswith(("rtmp://", "rtmps://", "http://", "https://")):
+            cmd.extend(["-rw_timeout", io_timeout_us])
         cmd.extend(
             [
                 "-hwaccel",
@@ -210,8 +225,7 @@ class _FFmpegVAAPICapture:
                 line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line:
                     continue
-                if len(self._stderr_tail) < 30:
-                    self._stderr_tail.append(line)
+                self._stderr_tail.append(line)
                 if not self._dims_event.is_set():
                     m = self._STREAM_DIMS_RE.search(line)
                     if m:
@@ -225,12 +239,34 @@ class _FFmpegVAAPICapture:
         finally:
             self._dims_event.set()
 
-    @staticmethod
-    def _read_exact_into(pipe: Any, target: bytearray) -> bool:
+    def _read_exact_into(
+        self, pipe: Any, target: bytearray, timeout: float | None = None
+    ) -> bool:
+        eff_timeout = self._read_timeout if timeout is None else max(0.05, float(timeout))
+        deadline = time.monotonic() + eff_timeout
+        try:
+            fd = pipe.fileno()
+        except (AttributeError, OSError, ValueError):
+            fd = None
+
         view = memoryview(target)
         total = len(target)
         pos = 0
         while pos < total:
+            if self._closed:
+                return False
+            if fd is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return False
+                try:
+                    ready, _, _ = select.select([fd], [], [], min(remaining, 0.5))
+                except InterruptedError:
+                    continue
+                except (OSError, ValueError):
+                    return False
+                if not ready:
+                    continue
             try:
                 n = pipe.readinto(view[pos:])
             except (OSError, ValueError):
@@ -241,6 +277,7 @@ class _FFmpegVAAPICapture:
         return True
 
     def open(self, timeout: float = 8.0) -> bool:
+        open_deadline = time.monotonic() + max(0.5, float(timeout))
         cmd, env = self._build_cmd()
         try:
             self._proc = subprocess.Popen(
@@ -266,7 +303,7 @@ class _FFmpegVAAPICapture:
         else:
             self._dims_event.set()
 
-        self._dims_event.wait(timeout=max(0.5, float(timeout)))
+        self._dims_event.wait(timeout=max(0.5, open_deadline - time.monotonic()))
         if self._width <= 0 or self._height <= 0 or self._proc.stdout is None:
             self.release()
             return False
@@ -278,7 +315,11 @@ class _FFmpegVAAPICapture:
 
         self._bufs = [bytearray(nbytes), bytearray(nbytes)]
         self._buf_idx = 0
-        if not self._read_exact_into(self._proc.stdout, self._bufs[0]):
+        if not self._read_exact_into(
+            self._proc.stdout,
+            self._bufs[0],
+            timeout=max(0.5, open_deadline - time.monotonic()),
+        ):
             self.release()
             return False
 
@@ -301,7 +342,9 @@ class _FFmpegVAAPICapture:
             self._has_prefetched = False
             return True
         next_idx = 1 - self._buf_idx
-        if not self._read_exact_into(self._proc.stdout, self._bufs[next_idx]):
+        if not self._read_exact_into(
+            self._proc.stdout, self._bufs[next_idx], timeout=self._read_timeout
+        ):
             return False
         self._buf_idx = next_idx
         return True
@@ -330,16 +373,10 @@ class _FFmpegVAAPICapture:
             proc = self._proc
             self._proc = None
         if proc is not None:
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
             if proc.poll() is None:
                 try:
                     proc.terminate()
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     try:
                         proc.kill()
@@ -348,13 +385,54 @@ class _FFmpegVAAPICapture:
                         pass
                 except OSError:
                     pass
-        if self._stderr_thread is not None and self._stderr_thread.is_alive():
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+        if (
+            self._stderr_thread is not None
+            and self._stderr_thread is not threading.current_thread()
+            and self._stderr_thread.is_alive()
+        ):
             self._stderr_thread.join(timeout=1.0)
+
+
+def _open_cv_capture(
+    source: str,
+    *,
+    is_file: bool = False,
+    open_timeout_ms: int = 15000,
+    read_timeout_ms: int = 15000,
+) -> cv2.VideoCapture:
+    """Open an OpenCV FFmpeg VideoCapture with bounded network open/read timeouts."""
+    if (
+        not is_file
+        and hasattr(cv2, "CAP_PROP_OPEN_TIMEOUT_MSEC")
+        and hasattr(cv2, "CAP_PROP_READ_TIMEOUT_MSEC")
+    ):
+        params = [
+            cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+            int(open_timeout_ms),
+            cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+            int(read_timeout_ms),
+        ]
+        try:
+            return cv2.VideoCapture(source, cv2.CAP_FFMPEG, params)
+        except TypeError:
+            pass
+    return cv2.VideoCapture(source, cv2.CAP_FFMPEG)
 
 
 def test_stream_connection(source: str, timeout_sec: float = 25.0) -> dict[str, Any]:
     """Open a stream or video file briefly to verify connectivity and resolution."""
-    cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    cap = _open_cv_capture(
+        source,
+        is_file="://" not in source,
+        open_timeout_ms=int(timeout_sec * 1000),
+        read_timeout_ms=int(min(timeout_sec, 15.0) * 1000),
+    )
     if not cap.isOpened():
         cap.release()
         return {"ok": False, "error": f"Could not open stream: {mask_rtsp_url(source)}"}
@@ -383,6 +461,14 @@ def test_stream_connection(source: str, timeout_sec: float = 25.0) -> dict[str, 
 
 class StreamWorker:
     """Background worker that reads the NVR/video stream, runs YOLO+ByteTrack, and updates stats."""
+
+    VAAPI_READ_TIMEOUT_SEC: float = 15.0
+    OPENCV_OPEN_TIMEOUT_MS: int = 15000
+    OPENCV_READ_TIMEOUT_MS: int = 15000
+    STREAM_STALL_TIMEOUT_SEC: float = 20.0
+    STREAM_FIRST_FRAME_TIMEOUT_SEC: float = 20.0
+    HTTP_SNAP_STALL_TIMEOUT_SEC: float = 20.0
+    HTTP_SNAP_REPROBE_RTSP_SEC: float = 60.0
 
     def __init__(self, settings: Settings, db: Database) -> None:
         self.settings = settings
@@ -444,6 +530,8 @@ class StreamWorker:
         self._active_violation_snaps: dict[tuple[int, str], dict[str, Any]] = {}
         self._hw_diag_cache: tuple[float, dict[str, Any]] | None = None
         self._video_decode_backend: str = "software"
+        self._last_frame_mono: float = 0.0
+        self._reconnect_count: int = 0
 
     def get_source_url(self, cfg: RuntimeConfig | None = None) -> str:
         c = cfg or self.config
@@ -895,6 +983,12 @@ class StreamWorker:
                 "model_loading": self._model_loading,
                 "model_loading_target": self._model_loading_target,
                 "model_error": self._model_error,
+                "reconnect_count": self._reconnect_count,
+                "last_frame_age_sec": (
+                    round(max(0.0, time.monotonic() - self._last_frame_mono), 1)
+                    if self._last_frame_mono > 0.0
+                    else None
+                ),
             }
 
     def get_hardware_diagnostics(self, refresh: bool = False) -> dict[str, Any]:
@@ -1800,47 +1894,74 @@ class StreamWorker:
             self._set_status("error", f"Inference error: {exc}")
             time.sleep(1.0)
 
-    def _run_http_snap_fallback(self) -> bool:
+    def _run_http_snap_fallback(self, max_duration_sec: float | None = None) -> bool:
         """Poll Reolink HTTP Snap API in a background reader thread. Returns True if frames were served."""
         cfg = self.config
         client = ReolinkHTTPSnapClient(cfg.nvr_host, cfg.nvr_channel, cfg.nvr_user, cfg.nvr_pass)
         first = client.fetch_frame()
         if first is None:
+            client.close()
             return False
 
         self._set_status("connected_http", "Using HTTP Snap fallback")
         snap_lock = threading.Lock()
-        snap_state: dict[str, Any] = {"frame": first, "seq": 1, "alive": True}
+        snap_state: dict[str, Any] = {"frame": first, "seq": 1, "alive": True, "error": ""}
         reader_stop = threading.Event()
 
         def _http_reader() -> None:
             failures = 0
-            while not reader_stop.is_set() and not self._stop_event.is_set() and not self._reconnect_event.is_set():
-                frm = client.fetch_frame()
-                if frm is None:
-                    failures += 1
-                    if failures >= 5:
-                        snap_state["alive"] = False
-                        break
-                    time.sleep(0.3)
-                    continue
-                failures = 0
-                with snap_lock:
-                    snap_state["frame"] = frm
-                    snap_state["seq"] += 1
+            try:
+                while (
+                    not reader_stop.is_set()
+                    and not self._stop_event.is_set()
+                    and not self._reconnect_event.is_set()
+                ):
+                    frm = client.fetch_frame()
+                    if frm is None:
+                        failures += 1
+                        if failures >= 5:
+                            break
+                        time.sleep(0.3)
+                        continue
+                    failures = 0
+                    with snap_lock:
+                        snap_state["frame"] = frm
+                        snap_state["seq"] += 1
+            except Exception as exc:
+                snap_state["error"] = str(exc)
+                print(f"[stream] HTTP Snap reader error: {exc}", flush=True)
+            finally:
+                snap_state["alive"] = False
 
         reader_thread = threading.Thread(target=_http_reader, name="http-snap-reader", daemon=True)
         reader_thread.start()
 
         last_infer_ts = 0.0
         last_seq = 0
+        started_ts = time.monotonic()
+        last_frame_ts = started_ts
         try:
             while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                now = time.monotonic()
+                if max_duration_sec is not None and (now - started_ts) >= max_duration_sec:
+                    print(
+                        f"[stream] HTTP Snap fallback reprobe window ({max_duration_sec:.0f}s) elapsed, retrying primary stream...",
+                        flush=True,
+                    )
+                    return True
                 if not snap_state["alive"]:
+                    err_detail = str(snap_state.get("error") or "")
+                    msg = (
+                        f"HTTP Snap interrupted ({err_detail}), reconnecting..."
+                        if err_detail
+                        else "HTTP Snap interrupted, reconnecting..."
+                    )
+                    with self._lock:
+                        self._reconnect_count += 1
+                    self._set_status("reconnecting", msg)
                     return True
                 cfg = self.config
                 interval = 1.0 / max(cfg.target_fps, 0.5)
-                now = time.monotonic()
                 if (now - last_infer_ts) < interval:
                     time.sleep(0.01)
                     continue
@@ -1848,20 +1969,36 @@ class StreamWorker:
                     seq = snap_state["seq"]
                     frame = snap_state["frame"]
                 if frame is None or seq == last_seq:
+                    stall_limit = max(self.HTTP_SNAP_STALL_TIMEOUT_SEC, interval * 4.0)
+                    if (now - last_frame_ts) >= stall_limit:
+                        msg = f"HTTP Snap stalled (no new frames for {now - last_frame_ts:.0f}s), reconnecting..."
+                        print(f"[stream] {msg}", flush=True)
+                        with self._lock:
+                            self._reconnect_count += 1
+                        self._set_status("reconnecting", msg)
+                        return True
                     time.sleep(0.01)
                     continue
                 last_seq = seq
+                last_frame_ts = now
                 detector = self._ensure_detector(frame_wh=(frame.shape[1], frame.shape[0]))
                 if detector is None:
                     self._config_wake_event.wait(timeout=1.0)
                     self._config_wake_event.clear()
+                    last_frame_ts = time.monotonic()
                     continue
                 t0 = time.monotonic()
                 dt = t0 - last_infer_ts if last_infer_ts > 0 else interval
                 last_infer_ts = t0
                 self._process_single_frame(frame, detector, cfg, dt)
+                done_ts = time.monotonic()
+                last_frame_ts = done_ts
+                with self._lock:
+                    self._last_frame_mono = done_ts
         finally:
             reader_stop.set()
+            client.close()
+            reader_thread.join(timeout=2.0)
 
         return True
 
@@ -2263,16 +2400,15 @@ class StreamWorker:
                 if not has_grab:
                     ok_r, frm = cap.read()
                     if not ok_r or frm is None:
-                        rtsp_state["alive"] = False
                         break
                     last_retrieve_ts = time.monotonic()
                     with rtsp_lock:
                         rtsp_state["frame"] = frm
                         rtsp_state["seq"] += 1
+                        rtsp_state["last_frame_ts"] = last_retrieve_ts
                     continue
 
                 if not cap.grab():
-                    rtsp_state["alive"] = False
                     break
                 now_r = time.monotonic()
                 viewer_active = (now_r - getattr(self, "_last_viewer_ts", 0.0)) <= 5.0
@@ -2291,14 +2427,21 @@ class StreamWorker:
                     continue
                 ok_r, frm = cap.retrieve()
                 if not ok_r or frm is None:
-                    rtsp_state["alive"] = False
                     break
                 last_retrieve_ts = now_r
                 with rtsp_lock:
                     rtsp_state["frame"] = frm
                     rtsp_state["seq"] += 1
+                    rtsp_state["last_frame_ts"] = last_retrieve_ts
+        except Exception as exc:
+            rtsp_state["error"] = str(exc)
+            print(f"[stream] Capture reader error: {exc}", flush=True)
         finally:
-            cap.release()
+            rtsp_state["alive"] = False
+            try:
+                cap.release()
+            except Exception:
+                pass
 
     def _run_loop(self) -> None:
         with self._lock:
@@ -2306,195 +2449,297 @@ class StreamWorker:
 
         backoff = 1.0
         vaapi_failed_source = ""
+        had_stream_connection = False
         while not self._stop_event.is_set():
-            self._reconnect_event.clear()
-            self._config_wake_event.clear()
-            cfg = self.config
-
-            source = self.get_source_url(cfg)
-            is_file = bool(cfg.test_video_path.strip())
-
-            if not is_file and not cfg.nvr_pass and not cfg.nvr_user:
-                self._video_decode_backend = "software"
-                self._set_status("waiting_for_credentials", "Enter NVR username/password in Settings.")
-                with self._lock:
-                    self._latest_jpeg = self._render_placeholder("Configure NVR credentials or Test Video in Settings")
-                self._config_wake_event.wait(timeout=2.0)
-                continue
-
-            if not is_file and cfg.stream_mode == "http_snap":
-                self._video_decode_backend = "software"
-                if self._run_http_snap_fallback():
-                    backoff = 1.0
-                    continue
-                self._set_status("reconnecting", f"HTTP Snap failed for {cfg.nvr_host}")
-                with self._lock:
-                    self._latest_jpeg = self._render_placeholder(f"Reconnecting HTTP Snap to {cfg.nvr_host}...")
-                self._config_wake_event.wait(timeout=backoff)
-                backoff = min(backoff * 2.0, 15.0)
-                continue
-
-            self._set_status("connecting", "")
-            with self._lock:
-                self._latest_jpeg = self._render_placeholder(f"Connecting to {mask_rtsp_url(source)}...")
-
-            cap: Any = None
-            self._video_decode_backend = "software"
-            if not is_file and source != vaapi_failed_source:
-                render_node = self._find_vaapi_render_node()
-                if render_node is not None:
-                    va_cap = _FFmpegVAAPICapture(source, render_node=render_node)
-                    if va_cap.open():
-                        cap = va_cap
-                        self._video_decode_backend = "vaapi"
-                    else:
-                        va_cap.release()
-                        vaapi_failed_source = source
-
-            if cap is None:
-                cap = cv2.VideoCapture(source, cv2.CAP_FFMPEG)
-            if not cap.isOpened():
-                cap.release()
-                self._video_decode_backend = "software"
-                # Fall back to Reolink HTTP Snap API when RTSP cannot open
-                if not is_file and cfg.stream_mode == "auto" and self._run_http_snap_fallback():
-                    backoff = 1.0
-                    continue
-                self._set_status("reconnecting", f"Cannot open {mask_rtsp_url(source)}")
-                with self._lock:
-                    self._latest_jpeg = self._render_placeholder(f"Reconnecting to {mask_rtsp_url(source)}...")
-                self._config_wake_event.wait(timeout=backoff)
-                backoff = min(backoff * 2.0, 15.0)
-                continue
-
-            if hasattr(cap, "set"):
-                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            backoff = 1.0
-            last_infer_ts = 0.0
-            first_frame_seen = False
-
-            # Dedicated RTSP/RTMP reader thread drains cap.grab() at stream rate and skips unneeded retrieve().
-            # A separate preview thread encodes only the newest frame strictly forward in time (no rubber-banding).
-            rtsp_lock = threading.Lock()
-            rtsp_state: dict[str, Any] = {"frame": None, "seq": 0, "alive": True}
-            reader_stop = threading.Event()
-            reader_thread: threading.Thread | None = None
-            preview_thread: threading.Thread | None = None
-            if not is_file:
-                def _rtsp_reader() -> None:
-                    self._consume_live_capture_loop(cap, rtsp_state, rtsp_lock, reader_stop)
-
-                def _preview_publisher() -> None:
-                    last_p_seq = 0
-                    while (
-                        not reader_stop.is_set()
-                        and not self._stop_event.is_set()
-                        and not self._reconnect_event.is_set()
-                    ):
-                        if (time.monotonic() - getattr(self, "_last_viewer_ts", 0.0)) > 5.0:
-                            time.sleep(0.25)
-                            continue
-                        with rtsp_lock:
-                            seq = rtsp_state["seq"]
-                            frm = rtsp_state["frame"]
-                        if frm is None or seq == last_p_seq:
-                            time.sleep(0.02)
-                            continue
-                        last_p_seq = seq
-                        with self._lock:
-                            tracks, statuses, zones, lines = self._latest_overlay
-                            pcfg = self.config
-                            motion_idle = bool(
-                                pcfg.motion_gate_enabled
-                                and self._motion_state == "idle"
-                                and not self._active_dwells
-                            )
-                        jpg = self._render_preview_jpeg(frm, tracks, statuses, zones, lines, pcfg)
-                        if jpg is not None:
-                            with self._lock:
-                                self._latest_jpeg = jpg
-                        if motion_idle:
-                            for _ in range(8):
-                                if (
-                                    reader_stop.is_set()
-                                    or self._stop_event.is_set()
-                                    or self._reconnect_event.is_set()
-                                    or self._motion_state != "idle"
-                                    or self._active_dwells
-                                ):
-                                    break
-                                time.sleep(0.05)
-                        else:
-                            time.sleep(0.08)
-
-                reader_thread = threading.Thread(target=_rtsp_reader, name="rtsp-reader", daemon=True)
-                reader_thread.start()
-                preview_thread = threading.Thread(target=_preview_publisher, name="preview-pub", daemon=True)
-                preview_thread.start()
-
-            last_seq = 0
-            while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+            try:
+                self._reconnect_event.clear()
+                self._config_wake_event.clear()
                 cfg = self.config
-                interval = 1.0 / max(cfg.target_fps, 0.5)
 
-                if is_file:
-                    ok, frame = cap.read()
-                    if not ok:
-                        # Loop test video seamlessly
-                        cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                        if self._detector is not None:
-                            self._detector.reset()
-                        self._flush_pending_violation_webhooks(synchronous=False)
-                        self.hotspot.clear_tracks()
-                        self.motion_gate.reset()
-                        self._has_inferred_frame = False
-                        ok, frame = cap.read()
-                        if not ok:
-                            break
-                    now = time.monotonic()
-                    sleep_time = interval - (now - last_infer_ts)
-                    if sleep_time > 0:
-                        time.sleep(min(sleep_time, 0.25))
-                        continue
-                else:
-                    if not rtsp_state["alive"]:
-                        self._set_status("reconnecting", "Stream interrupted, reconnecting...")
-                        break
-                    now = time.monotonic()
-                    if (now - last_infer_ts) < interval:
-                        time.sleep(0.005)
-                        continue
-                    with rtsp_lock:
-                        seq = rtsp_state["seq"]
-                        frame = rtsp_state["frame"]
-                    if frame is None or seq == last_seq:
-                        time.sleep(0.01)
-                        continue
-                    last_seq = seq
+                source = self.get_source_url(cfg)
+                is_file = bool(cfg.test_video_path.strip())
 
-                detector = self._ensure_detector(frame_wh=(frame.shape[1], frame.shape[0]))
-                if detector is None:
-                    self._config_wake_event.wait(timeout=1.0)
-                    self._config_wake_event.clear()
+                if not is_file and not cfg.nvr_pass and not cfg.nvr_user:
+                    self._video_decode_backend = "software"
+                    self._set_status("waiting_for_credentials", "Enter NVR username/password in Settings.")
+                    with self._lock:
+                        self._latest_jpeg = self._render_placeholder(
+                            "Configure NVR credentials or Test Video in Settings"
+                        )
+                    self._config_wake_event.wait(timeout=2.0)
                     continue
 
-                if not first_frame_seen:
-                    first_frame_seen = True
-                    self._set_status("connected", "")
+                if not is_file and cfg.stream_mode == "http_snap":
+                    self._video_decode_backend = "software"
+                    if self._run_http_snap_fallback():
+                        had_stream_connection = True
+                        backoff = 1.0
+                        continue
+                    self._set_status("reconnecting", f"HTTP Snap failed for {cfg.nvr_host}")
+                    with self._lock:
+                        self._latest_jpeg = self._render_placeholder(
+                            f"Reconnecting HTTP Snap to {cfg.nvr_host}..."
+                        )
+                    self._config_wake_event.wait(timeout=backoff)
+                    backoff = min(backoff * 2.0, 15.0)
+                    continue
 
-                t0 = time.monotonic()
-                dt = t0 - last_infer_ts if last_infer_ts > 0 else interval
-                last_infer_ts = t0
-                self._process_single_frame(frame, detector, cfg, dt, publish_preview=is_file)
+                self._set_status("connecting", "")
+                with self._lock:
+                    self._latest_jpeg = self._render_placeholder(
+                        f"Connecting to {mask_rtsp_url(source)}..."
+                    )
 
-            reader_stop.set()
-            if isinstance(cap, _FFmpegVAAPICapture):
-                cap.release()
-            if preview_thread is not None:
-                preview_thread.join(timeout=1.5)
-            if reader_thread is not None:
-                reader_thread.join(timeout=3.0)
-            else:
-                cap.release()
-            if not first_frame_seen and not is_file and cfg.stream_mode == "auto" and not self._stop_event.is_set() and not self._reconnect_event.is_set():
-                self._run_http_snap_fallback()
+                cap: Any = None
+                self._video_decode_backend = "software"
+                vaapi_open_failed = False
+                if not is_file and source != vaapi_failed_source:
+                    render_node = self._find_vaapi_render_node()
+                    if render_node is not None:
+                        va_cap = _FFmpegVAAPICapture(
+                            source,
+                            render_node=render_node,
+                            read_timeout=self.VAAPI_READ_TIMEOUT_SEC,
+                        )
+                        if va_cap.open():
+                            cap = va_cap
+                            self._video_decode_backend = "vaapi"
+                        else:
+                            va_cap.release()
+                            vaapi_open_failed = True
+
+                if cap is None:
+                    cap = _open_cv_capture(
+                        source,
+                        is_file=is_file,
+                        open_timeout_ms=self.OPENCV_OPEN_TIMEOUT_MS,
+                        read_timeout_ms=self.OPENCV_READ_TIMEOUT_MS,
+                    )
+                    if vaapi_open_failed and cap.isOpened():
+                        vaapi_failed_source = source
+                if not cap.isOpened():
+                    cap.release()
+                    self._video_decode_backend = "software"
+                    # Fall back to Reolink HTTP Snap API when RTSP cannot open
+                    reprobe_sec = self.HTTP_SNAP_REPROBE_RTSP_SEC if had_stream_connection else None
+                    if (
+                        not is_file
+                        and cfg.stream_mode == "auto"
+                        and self._run_http_snap_fallback(max_duration_sec=reprobe_sec)
+                    ):
+                        backoff = 1.0
+                        continue
+                    self._set_status("reconnecting", f"Cannot open {mask_rtsp_url(source)}")
+                    with self._lock:
+                        self._latest_jpeg = self._render_placeholder(
+                            f"Reconnecting to {mask_rtsp_url(source)}..."
+                        )
+                    self._config_wake_event.wait(timeout=backoff)
+                    backoff = min(backoff * 2.0, 15.0)
+                    continue
+
+                if hasattr(cap, "set"):
+                    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                last_infer_ts = 0.0
+                first_frame_seen = False
+                stream_started_ts = time.monotonic()
+                last_frame_ts = stream_started_ts
+
+                # Dedicated RTSP/RTMP reader thread drains cap.grab() at stream rate and skips unneeded retrieve().
+                # A separate preview thread encodes only the newest frame strictly forward in time (no rubber-banding).
+                rtsp_lock = threading.Lock()
+                rtsp_state: dict[str, Any] = {
+                    "frame": None,
+                    "seq": 0,
+                    "alive": True,
+                    "error": "",
+                    "last_frame_ts": stream_started_ts,
+                }
+                reader_stop = threading.Event()
+                reader_thread: threading.Thread | None = None
+                preview_thread: threading.Thread | None = None
+                if not is_file:
+                    def _rtsp_reader() -> None:
+                        self._consume_live_capture_loop(cap, rtsp_state, rtsp_lock, reader_stop)
+
+                    def _preview_publisher() -> None:
+                        last_p_seq = 0
+                        while (
+                            not reader_stop.is_set()
+                            and not self._stop_event.is_set()
+                            and not self._reconnect_event.is_set()
+                        ):
+                            try:
+                                if (time.monotonic() - getattr(self, "_last_viewer_ts", 0.0)) > 5.0:
+                                    time.sleep(0.25)
+                                    continue
+                                with rtsp_lock:
+                                    seq = rtsp_state["seq"]
+                                    frm = rtsp_state["frame"]
+                                if frm is None or seq == last_p_seq:
+                                    time.sleep(0.02)
+                                    continue
+                                last_p_seq = seq
+                                with self._lock:
+                                    tracks, statuses, zones, lines = self._latest_overlay
+                                    pcfg = self.config
+                                    motion_idle = bool(
+                                        pcfg.motion_gate_enabled
+                                        and self._motion_state == "idle"
+                                        and not self._active_dwells
+                                    )
+                                jpg = self._render_preview_jpeg(
+                                    frm, tracks, statuses, zones, lines, pcfg
+                                )
+                                if jpg is not None:
+                                    with self._lock:
+                                        self._latest_jpeg = jpg
+                                if motion_idle:
+                                    for _ in range(8):
+                                        if (
+                                            reader_stop.is_set()
+                                            or self._stop_event.is_set()
+                                            or self._reconnect_event.is_set()
+                                            or self._motion_state != "idle"
+                                            or self._active_dwells
+                                        ):
+                                            break
+                                        time.sleep(0.05)
+                                else:
+                                    time.sleep(0.08)
+                            except Exception as exc:
+                                print(f"[stream] Preview render error: {exc}", flush=True)
+                                time.sleep(0.25)
+
+                    reader_thread = threading.Thread(target=_rtsp_reader, name="rtsp-reader", daemon=True)
+                    reader_thread.start()
+                    preview_thread = threading.Thread(
+                        target=_preview_publisher, name="preview-pub", daemon=True
+                    )
+                    preview_thread.start()
+
+                last_seq = 0
+                try:
+                    while not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                        cfg = self.config
+                        interval = 1.0 / max(cfg.target_fps, 0.5)
+
+                        if is_file:
+                            ok, frame = cap.read()
+                            if not ok:
+                                # Loop test video seamlessly
+                                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                                if self._detector is not None:
+                                    self._detector.reset()
+                                self._flush_pending_violation_webhooks(synchronous=False)
+                                self.hotspot.clear_tracks()
+                                self.motion_gate.reset()
+                                self._has_inferred_frame = False
+                                ok, frame = cap.read()
+                                if not ok:
+                                    break
+                            now = time.monotonic()
+                            sleep_time = interval - (now - last_infer_ts)
+                            if sleep_time > 0:
+                                time.sleep(min(sleep_time, 0.25))
+                                continue
+                        else:
+                            if not rtsp_state["alive"]:
+                                err_detail = str(rtsp_state.get("error") or "")
+                                msg = (
+                                    f"Stream interrupted ({err_detail}), reconnecting..."
+                                    if err_detail
+                                    else "Stream interrupted, reconnecting..."
+                                )
+                                print(f"[stream] {msg}", flush=True)
+                                with self._lock:
+                                    self._reconnect_count += 1
+                                self._set_status("reconnecting", msg)
+                                break
+                            now = time.monotonic()
+                            if (now - last_infer_ts) < interval:
+                                time.sleep(0.005)
+                                continue
+                            with rtsp_lock:
+                                seq = rtsp_state["seq"]
+                                frame = rtsp_state["frame"]
+                            if frame is None or seq == last_seq:
+                                stall_limit = (
+                                    self.STREAM_STALL_TIMEOUT_SEC
+                                    if first_frame_seen
+                                    else self.STREAM_FIRST_FRAME_TIMEOUT_SEC
+                                )
+                                effective_stall_limit = max(stall_limit, interval * 4.0)
+                                if (now - last_frame_ts) >= effective_stall_limit:
+                                    msg = f"Stream stalled (no new frames for {now - last_frame_ts:.0f}s), reconnecting..."
+                                    print(f"[stream] {msg}", flush=True)
+                                    with self._lock:
+                                        self._reconnect_count += 1
+                                    self._set_status("reconnecting", msg)
+                                    break
+                                time.sleep(0.01)
+                                continue
+                            last_seq = seq
+                            last_frame_ts = now
+
+                        detector = self._ensure_detector(frame_wh=(frame.shape[1], frame.shape[0]))
+                        if detector is None:
+                            self._config_wake_event.wait(timeout=1.0)
+                            self._config_wake_event.clear()
+                            last_frame_ts = time.monotonic()
+                            continue
+
+                        is_first = not first_frame_seen
+                        if is_first:
+                            first_frame_seen = True
+                            had_stream_connection = True
+                            backoff = 1.0
+                            self._set_status("connected", "")
+                            print(
+                                f"[stream] Connected ({self._video_decode_backend}) to {mask_rtsp_url(source)}",
+                                flush=True,
+                            )
+
+                        t0 = time.monotonic()
+                        dt = t0 - last_infer_ts if last_infer_ts > 0 else interval
+                        last_infer_ts = t0
+                        self._process_single_frame(
+                            frame, detector, cfg, dt, publish_preview=(is_file or is_first)
+                        )
+                        done_ts = time.monotonic()
+                        last_frame_ts = done_ts
+                        with self._lock:
+                            self._last_frame_mono = done_ts
+                finally:
+                    reader_stop.set()
+                    if isinstance(cap, _FFmpegVAAPICapture):
+                        cap.release()
+                    if preview_thread is not None:
+                        preview_thread.join(timeout=1.5)
+                    if reader_thread is not None:
+                        reader_thread.join(timeout=3.0)
+                    else:
+                        cap.release()
+
+                if not is_file and not self._stop_event.is_set() and not self._reconnect_event.is_set():
+                    self.motion_gate.reset()
+                    self._has_inferred_frame = False
+                    if not first_frame_seen and cfg.stream_mode == "auto":
+                        reprobe_sec = self.HTTP_SNAP_REPROBE_RTSP_SEC if had_stream_connection else None
+                        if self._run_http_snap_fallback(max_duration_sec=reprobe_sec):
+                            backoff = 1.0
+                            continue
+                    session_dur = time.monotonic() - stream_started_ts
+                    if session_dur >= 5.0:
+                        backoff = 1.0
+                        delay = 1.0
+                    else:
+                        delay = backoff
+                        backoff = min(backoff * 2.0, 15.0)
+                    self._config_wake_event.wait(timeout=delay)
+            except Exception as exc:
+                print(f"[stream] Worker loop error: {exc}", flush=True)
+                traceback.print_exc()
+                self._set_status("reconnecting", f"Worker error: {exc}")
+                self._config_wake_event.wait(timeout=backoff)
+                backoff = min(backoff * 2.0, 15.0)

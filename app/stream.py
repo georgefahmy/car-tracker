@@ -27,7 +27,6 @@ try:
 except ImportError:  # pragma: no cover
     psutil = None
 
-from app.alpr import LicensePlateReader
 from app.config import (
     RuntimeConfig,
     Settings,
@@ -506,7 +505,6 @@ class StreamWorker:
         self.motion_gate = MotionGate()
         self._motion_state: str = "off"
         self._has_inferred_frame: bool = False
-        self.alpr = LicensePlateReader()
         self.ha_publisher = HomeAssistantPublisher(db=db)
 
         self._latest_jpeg: bytes | None = None
@@ -519,7 +517,6 @@ class StreamWorker:
         self._active_people: int = 0
         self._active_dwells: list[dict[str, Any]] = []
         self._last_violation: dict[str, Any] | None = None
-        self._last_plate: dict[str, Any] = {"plate": "", "confidence": 0.0, "updated_at": ""}
         self._prev_red_zone_occupied: bool = False
         self._latest_overlay: tuple[
             list[TrackedDetection], dict[int, dict[str, Any]], list[Any], list[Any]
@@ -857,7 +854,6 @@ class StreamWorker:
         )
         with self._lock:
             dwells = list(self._active_dwells)
-            last_plate = dict(self._last_plate)
             last_violation = self._last_violation
             active_cars = self._active_cars
             active_people = self._active_people
@@ -878,9 +874,6 @@ class StreamWorker:
             "samples_count": speed.get("samples_count", 0),
             "violations_total": violations_total,
             "last_violation": last_violation,
-            "last_plate": last_plate.get("plate", ""),
-            "last_plate_confidence": last_plate.get("confidence", 0.0),
-            "last_plate_updated_at": last_plate.get("updated_at", ""),
             "red_zone_occupied": len(dwells) > 0,
             "dwelling_vehicles": len(dwells),
             "max_dwell_seconds": max((float(d.get("dwell_seconds", 0.0)) for d in dwells), default=0.0),
@@ -945,7 +938,6 @@ class StreamWorker:
                 "heatmap_mode": self.config.heatmap_mode,
                 "heatmap_started_at": self.hotspot.started_at,
                 "last_violation": self._last_violation,
-                "last_plate": dict(self._last_plate),
                 "ha": ha_status,
                 "system": system_metrics,
                 "speed": self.line_monitor.get_speed_summary(),
@@ -1223,7 +1215,7 @@ class StreamWorker:
         )
 
     def _refresh_violation_snapshot(self, entry: dict[str, Any], dwell_seconds: float) -> bool:
-        """Re-render the original trigger violation photo with the updated dwell duration and plate."""
+        """Re-render the original trigger violation photo with the updated dwell duration."""
         clean_bytes: bytes = entry.get("clean_jpeg", b"")
         if not clean_bytes:
             return False
@@ -1263,9 +1255,6 @@ class StreamWorker:
             target_status["in_red_zone"] = True
             target_status["violation"] = True
             target_status["dwell_seconds"] = round(float(dwell_seconds), 1)
-        plate_txt = str((entry.get("record") or {}).get("license_plate") or "").strip()
-        if plate_txt and not target_status.get("license_plate"):
-            target_status["license_plate"] = plate_txt
 
         updated_img = self._render_subject_snapshot(
             base_frame=base_img,
@@ -1295,12 +1284,10 @@ class StreamWorker:
             1,
         )
         last_seen_iso = str(snap_entry.get("last_seen_iso") or "")
-        plate_txt = str((snap_entry.get("record") or {}).get("license_plate") or "")
         self.db.update_violation_dwell(
             snap_entry["violation_id"],
             final_dwell,
             flagged_at=last_seen_iso or None,
-            license_plate=plate_txt or None,
         )
         self._refresh_violation_snapshot(snap_entry, final_dwell)
         snap_entry["last_rendered_dwell"] = final_dwell
@@ -1312,8 +1299,6 @@ class StreamWorker:
                 self._last_violation["dwell_seconds"] = final_dwell
                 if last_seen_iso:
                     self._last_violation["flagged_at"] = last_seen_iso
-                if plate_txt:
-                    self._last_violation["license_plate"] = plate_txt
         if snap_entry.get("webhook_pending"):
             snap_entry["webhook_pending"] = False
             wh_url = (
@@ -1325,8 +1310,6 @@ class StreamWorker:
                 rec_payload["dwell_seconds"] = final_dwell
                 if last_seen_iso:
                     rec_payload["flagged_at"] = last_seen_iso
-                if plate_txt:
-                    rec_payload["license_plate"] = plate_txt
                 self._dispatch_webhook(
                     wh_url,
                     rec_payload,
@@ -1419,24 +1402,6 @@ class StreamWorker:
             snap_base = self._get_highres_violation_frame(frame, cfg)
             sh, sw = snap_base.shape[:2]
             snap_tracks = self._scale_tracks(tracks, w, h, sw, sh)
-            track_bbox_map = {t.track_id: t.bbox_xyxy for t in snap_tracks}
-            plates_by_tid: dict[int, tuple[str, float]] = {}
-
-            if cfg.alpr_enabled:
-                event_tids = {
-                    v.track_id for v in step.new_violations if v.vehicle_class != "person"
-                } | {int(sp["track_id"]) for sp in speeding_events}
-                for tid in event_tids:
-                    plate, plate_conf = self.alpr.read_plate(snap_base, track_bbox_map.get(tid))
-                    if plate:
-                        plates_by_tid[tid] = (plate, plate_conf)
-                        step.track_statuses.setdefault(tid, {})["license_plate"] = plate
-                        with self._lock:
-                            self._last_plate = {
-                                "plate": plate,
-                                "confidence": plate_conf,
-                                "updated_at": datetime.now(timezone.utc).isoformat(),
-                            }
 
             clean_jpeg = b""
             clean_source = snap_base
@@ -1469,7 +1434,6 @@ class StreamWorker:
                     person_dwell_threshold=cfg.person_zone_dwell_seconds,
                 )
                 self._write_jpeg_atomic(snap_path, v_img, quality=92)
-                plate_text = plates_by_tid.get(v.track_id, ("", 0.0))[0]
                 rec = self.db.add_violation(
                     track_id=v.track_id,
                     zone_id=v.zone_id,
@@ -1479,7 +1443,6 @@ class StreamWorker:
                     flagged_at=v.flagged_at,
                     dwell_seconds=v.dwell_seconds,
                     snapshot_filename=fname,
-                    license_plate=plate_text,
                 )
                 rec_dict = rec.model_dump()
                 if clean_jpeg:
@@ -1548,11 +1511,8 @@ class StreamWorker:
                 ts_slug = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
                 fname = f"speeding_{ts_slug}_t{sp['track_id']}.jpg"
                 snap_path = self.snapshots_dir / fname
-                plate_text = plates_by_tid.get(sp_tid, ("", 0.0))[0]
                 sp_status = dict(step.track_statuses.get(sp_tid) or {})
                 sp_status["speed_mph"] = float(sp["speed_mph"])
-                if plate_text:
-                    sp_status["license_plate"] = plate_text
                 sp_img = self._render_subject_snapshot(
                     base_frame=snap_base,
                     tracks=snap_tracks,
@@ -1572,7 +1532,6 @@ class StreamWorker:
                     flagged_at=now_iso,
                     dwell_seconds=float(sp["speed_mph"]),
                     snapshot_filename=fname,
-                    license_plate=plate_text,
                 )
                 with self._lock:
                     self._last_violation = rec.model_dump()
@@ -1623,44 +1582,13 @@ class StreamWorker:
                         datetime.fromtimestamp(eff_now_ts, tz=timezone.utc).astimezone().isoformat()
                     )
                     snap_entry["annotation_scale"] = float(cfg.annotation_scale)
-                    existing_plate = str(
-                        (snap_entry.get("record") or {}).get("license_plate")
-                        or (snap_entry.get("track_statuses", {}).get(orig_tid) or {}).get(
-                            "license_plate"
-                        )
-                        or ""
-                    )
-                    if (
-                        not existing_plate
-                        and should_refresh
-                        and cfg.alpr_enabled
-                        and not snap_entry.get("is_person")
-                    ):
-                        live_bbox = next(
-                            (t.bbox_xyxy for t in tracks if int(t.track_id) == orig_tid),
-                            None,
-                        )
-                        plate, plate_conf = self.alpr.read_plate(frame, live_bbox)
-                        if plate:
-                            snap_entry.setdefault("record", {})["license_plate"] = plate
-                            snap_entry.setdefault("track_statuses", {}).setdefault(
-                                orig_tid, {}
-                            )["license_plate"] = plate
-                            with self._lock:
-                                self._last_plate = {
-                                    "plate": plate,
-                                    "confidence": plate_conf,
-                                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                                }
 
                 if should_refresh:
                     last_seen_iso = str(snap_entry.get("last_seen_iso") or "")
-                    plate_txt = str((snap_entry.get("record") or {}).get("license_plate") or "")
                     self.db.update_violation_dwell(
                         snap_entry["violation_id"],
                         rounded_dwell,
                         flagged_at=last_seen_iso or None,
-                        license_plate=plate_txt or None,
                     )
                     self._refresh_violation_snapshot(snap_entry, rounded_dwell)
                     snap_entry["last_update_ts"] = now_mono
@@ -1673,8 +1601,6 @@ class StreamWorker:
                             self._last_violation["dwell_seconds"] = rounded_dwell
                             if last_seen_iso:
                                 self._last_violation["flagged_at"] = last_seen_iso
-                            if plate_txt:
-                                self._last_violation["license_plate"] = plate_txt
             if any_completed:
                 self._ha_wake_event.set()
 
@@ -2185,8 +2111,6 @@ class StreamWorker:
                         f"🚨 Red-Zone Violation: {record['vehicle_class'].upper()} #{record['track_id']} "
                         f"in {record['zone_name']} (dwell: {dwell_txt})"
                     )
-                if record.get("license_plate"):
-                    msg = f"{msg} • 🪪 Plate: **{record['license_plate']}**"
                 if is_discord:
                     file_tuple = (snap_path.name, jpg_bytes, "image/jpeg") if jpg_bytes is not None else None
                     self._post_discord_webhook(

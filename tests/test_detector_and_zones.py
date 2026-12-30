@@ -454,40 +454,8 @@ def test_two_line_speed_estimation() -> None:
     assert lm.get_speed_summary()["samples_count"] == 1
 
 
-def test_alpr_plate_normalization_and_reader() -> None:
-    from unittest.mock import MagicMock
-
-    from app.alpr import LicensePlateReader, normalize_plate_candidate
-
-    assert normalize_plate_candidate("7ABC123") == "7ABC123"
-    assert normalize_plate_candidate("CA 8XYZ-991") == "8XYZ991"
-    assert normalize_plate_candidate("12345A1") == "12345A1"
-    assert normalize_plate_candidate("TOYOTA") is None
-    assert normalize_plate_candidate("REOLINK") is None
-    assert normalize_plate_candidate("2026") is None
-    assert normalize_plate_candidate("AB") is None
-
-    reader = LicensePlateReader()
-    reader._ocr = MagicMock(
-        return_value=(
-            [
-                [[[10, 10], [90, 10], [90, 30], [10, 30]], "TESLA", 0.99],
-                [[[40, 150], [140, 150], [140, 180], [40, 180]], "7XYZ-421", 0.91],
-            ],
-            [0.02],
-        )
-    )
-    frame = np.zeros((300, 400, 3), dtype=np.uint8)
-    plate, conf = reader.read_plate(frame, bbox_xyxy=(50, 40, 250, 260))
-    assert plate == "7XYZ421"
-    assert abs(conf - 0.91) < 1e-3
-
-    # Errors in OCR never raise out of read_plate
-    reader._ocr = MagicMock(side_effect=RuntimeError("mock failure"))
-    assert reader.read_plate(frame) == ("", 0.0)
-
-
-def test_database_license_plate_migration_and_csv(tmp_path: Path) -> None:
+def test_database_legacy_license_plate_compat_and_csv(tmp_path: Path) -> None:
+    import json
     import sqlite3
 
     from app.database import Database
@@ -505,14 +473,27 @@ def test_database_license_plate_migration_and_csv(tmp_path: Path) -> None:
             started_at TEXT NOT NULL,
             flagged_at TEXT NOT NULL,
             dwell_seconds REAL NOT NULL,
-            snapshot_filename TEXT NOT NULL
+            snapshot_filename TEXT NOT NULL,
+            license_plate TEXT NOT NULL DEFAULT ''
         )
         """
+    )
+    conn.execute(
+        """
+        CREATE TABLE app_config (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            config_json TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO app_config (id, config_json) VALUES (1, ?)",
+        (json.dumps({"nvr_host": "192.168.1.99", "alpr_enabled": True}),),
     )
     conn.commit()
     conn.close()
 
-    # Initializing Database should migrate violations table cleanly without losing compatibility
+    # Initializing Database & StreamWorker against a legacy DB with license_plate/alpr_enabled works seamlessly
     migrated_db = Database(db_file)
     rec = migrated_db.add_violation(
         track_id=5,
@@ -523,13 +504,19 @@ def test_database_license_plate_migration_and_csv(tmp_path: Path) -> None:
         flagged_at="2026-11-14T20:00:20Z",
         dwell_seconds=20.0,
         snapshot_filename="violation_test.jpg",
-        license_plate="7ABC123",
     )
-    assert rec.license_plate == "7ABC123"
+    assert rec.track_id == 5
+    assert not hasattr(rec, "license_plate")
+    saved_cfg = migrated_db.get_saved_config()
+    assert saved_cfg is not None
+    from app.config import RuntimeConfig
+
+    rc = RuntimeConfig(**saved_cfg)
+    assert rc.nvr_host == "192.168.1.99"
+    assert not hasattr(rc, "alpr_enabled")
     migrated_db.close()
 
     settings = Settings(data_dir=str(tmp_path))
-    # Point test app directly to a fresh DB inside tmp_path via db_path=data_dir/tracker.db
     app = create_app(settings=settings, start_worker=False)
     with TestClient(app) as client:
         app.state.db.add_violation(
@@ -540,17 +527,16 @@ def test_database_license_plate_migration_and_csv(tmp_path: Path) -> None:
             started_at="2026-11-14T20:05:00Z",
             flagged_at="2026-11-14T20:05:25Z",
             dwell_seconds=25.0,
-            snapshot_filename="snap_plate.jpg",
-            license_plate="7ABC123",
+            snapshot_filename="snap_test.jpg",
         )
         items = client.get("/api/violations").json()
         assert len(items) == 1
-        assert items[0]["license_plate"] == "7ABC123"
+        assert "license_plate" not in items[0]
 
         csv_r = client.get("/api/violations/export.csv")
         assert csv_r.status_code == 200
-        assert "license_plate" in csv_r.text
-        assert "7ABC123" in csv_r.text
+        assert "license_plate" not in csv_r.text
+        assert "snap_test.jpg" in csv_r.text
 
 
 def test_home_assistant_publisher_and_api(tmp_path: Path, monkeypatch) -> None:
@@ -609,7 +595,7 @@ def test_home_assistant_publisher_and_api(tmp_path: Path, monkeypatch) -> None:
         body = ha_r.json()
         assert body["ok"] is True
         assert body["mode"] == "supervisor"
-        assert body["entities"] == 9
+        assert body["entities"] == 8
         assert body["device_name"] == "Car Tracker"
         assert body["device_registered"] is True
 
@@ -626,13 +612,14 @@ def test_home_assistant_publisher_and_api(tmp_path: Path, monkeypatch) -> None:
         assert "http://supervisor/core/api/states/binary_sensor.car_tracker_red_zone_occupied" in del_urls
         assert len(del_urls) == 8
 
-        # All 9 sensors were registered and then updated in a single batch webhook call
+        # All 8 sensors were registered and then updated in a single batch webhook call
         reg_sensor_calls = [b["data"] for u, _, b in posted if "/webhook/wh_car_tracker_1" in u and b.get("type") == "register_sensor"]
-        assert len(reg_sensor_calls) == 9
+        assert len(reg_sensor_calls) == 8
         assert any(s.get("unique_id") == "person_alerts" for s in reg_sensor_calls)
+        assert not any(s.get("unique_id") == "last_plate" for s in reg_sensor_calls)
         update_calls = [b["data"] for u, _, b in posted if "/webhook/wh_car_tracker_1" in u and b.get("type") == "update_sensor_states"]
         assert len(update_calls) == 1
-        assert len(update_calls[0]) == 9
+        assert len(update_calls[0]) == 8
 
         # Subsequent sync reuses saved registration without registering another device
         posted.clear()
@@ -785,9 +772,10 @@ def test_home_assistant_device_persistence_reregistration_and_fallback(tmp_path:
             )
         assert r_fb["ok"] is True
         assert r_fb["device_registered"] is False
-        assert r_fb["entities"] == 9
+        assert r_fb["entities"] == 8
         assert any("/api/states/sensor.car_tracker_vehicles_today" in u for u in fallback_calls)
         assert any("/api/states/sensor.car_tracker_person_alerts" in u for u in fallback_calls)
+        assert not any("/api/states/sensor.car_tracker_last_plate" in u for u in fallback_calls)
     finally:
         db.close()
 
@@ -1148,7 +1136,7 @@ def test_app_version_parsing_and_ui_exposure(tmp_path: Path) -> None:
     assert parse_version_from_config_yaml(tmp_path / "missing.yaml") is None
 
     expected_ver = parse_version_from_config_yaml(Path("car_tracker/config.yaml"))
-    assert expected_ver == "1.0.42"
+    assert expected_ver == "1.0.43"
     get_app_version.cache_clear()
     assert get_app_version() == expected_ver
     assert HomeAssistantPublisher.APP_VERSION == expected_ver
@@ -1799,9 +1787,9 @@ def test_ui_dialogs_settings_layout_and_tooltips(tmp_path: Path) -> None:
         assert "role" not in attrs
         assert "aria-modal" not in attrs
 
-    assert "static/icon.png?v=34" in collector.links
-    assert "static/styles.css?v=34" in collector.links
-    assert "static/app.js?v=34" in collector.scripts
+    assert "static/icon.png?v=35" in collector.links
+    assert "static/styles.css?v=35" in collector.links
+    assert "static/app.js?v=35" in collector.scripts
     for tip_id, btn_id in (
         ("tip-heatmap_toggle", "btnHeatmapToggle"),
         ("tip-heatmap_reset", "btnHeatmapReset"),
@@ -1890,7 +1878,6 @@ def test_ui_dialogs_settings_layout_and_tooltips(tmp_path: Path) -> None:
         "movement_threshold",
         "speed_limit_mph",
         "speed_capture_enabled",
-        "alpr_enabled",
         "exempt_emergency_vehicles",
         "emergency_min_saturation",
         "emergency_min_value",
@@ -2092,8 +2079,8 @@ def test_scheduled_person_zone_counter_time_windows_and_snapshots(tmp_path: Path
     assert full_r.new_person_alerts == 1
     assert full_r.new_violations[0].zone_id == "person_zone:after_hours"
 
-    # End-to-end API, snapshot generation, ALPR skip, HA payload, daily summary & stats reset
-    settings = Settings(data_dir=str(tmp_path / "data"), ha_enabled=False, alpr_enabled=True)
+    # End-to-end API, snapshot generation, HA payload, daily summary & stats reset
+    settings = Settings(data_dir=str(tmp_path / "data"), ha_enabled=False)
     app = create_app(settings=settings, start_worker=False)
     with TestClient(app) as client:
         zr = client.put("/api/zones", json=[pzone.model_dump()])
@@ -2146,18 +2133,17 @@ def test_scheduled_person_zone_counter_time_windows_and_snapshots(tmp_path: Path
                 }
             },
         )
-        with patch.object(worker.alpr, "read_plate", side_effect=AssertionError("ALPR should skip people")):
-            worker._handle_step_events(
-                frame=frame,
-                w=640,
-                h=360,
-                tracks=[p_det],
-                step=step,
-                zones=[pzone],
-                counting_lines=[],
-                cfg=worker.config,
-                speeding_events=[],
-            )
+        worker._handle_step_events(
+            frame=frame,
+            w=640,
+            h=360,
+            tracks=[p_det],
+            step=step,
+            zones=[pzone],
+            counting_lines=[],
+            cfg=worker.config,
+            speeding_events=[],
+        )
         app.state.db.increment_stats(person_alerts=1, unique_people=1, total_people=1)
 
         viols = client.get("/api/violations").json()
@@ -2398,18 +2384,16 @@ def test_hardware_diagnostics_dockerfile_and_thermal_priority(tmp_path: Path) ->
         assert "diagnosis" in r2.json()
 
 
-def test_gpu_fp16_cache_vaapi_grab_and_alpr(tmp_path: Path, monkeypatch) -> None:
+def test_gpu_fp16_cache_vaapi_and_grab(tmp_path: Path, monkeypatch) -> None:
     import os
     import sys
     import threading
     import types
 
-    import rapidocr_onnxruntime
     import torch
     import ultralytics
 
     import app.detector as detector_mod
-    from app.alpr import LicensePlateReader
     from app.config import RuntimeConfig, Settings
     from app.database import Database
     from app.detector import (
@@ -2651,24 +2635,6 @@ def test_gpu_fp16_cache_vaapi_grab_and_alpr(tmp_path: Path, monkeypatch) -> None
     assert counting_cap.retrieves == 1
     assert counting_cap.released is True
     assert rtsp_state["seq"] == 1
-
-    # 6. LicensePlateReader thread caps, roof trim, and 4K crop cap
-    rapid_kwargs: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        rapidocr_onnxruntime,
-        "RapidOCR",
-        lambda **kw: rapid_kwargs.append(dict(kw)) or "fake_ocr",
-    )
-    lpr = LicensePlateReader()
-    assert lpr._ensure_ocr() == "fake_ocr"
-    assert rapid_kwargs == [{"intra_op_num_threads": min(2, max(1, os.cpu_count() or 2)), "inter_op_num_threads": 1, "use_cls": False}]
-
-    # Tall 4K vehicle crop: top 15% (1000..1150) trimmed out, width > 960 downscaled to 960
-    uhd_frame = np.zeros((2160, 3840, 3), dtype=np.uint8)
-    uhd_frame[1000:1140, :] = 255  # roof area (white)
-    crop_4k = LicensePlateReader.crop_vehicle_region(uhd_frame, (200, 1000, 2200, 2000))
-    assert crop_4k.shape[1] == 960
-    assert int(crop_4k[0].mean()) == 0
 
 
 def test_line_roles_count_only_vs_speed_only(tmp_path: Path, monkeypatch) -> None:
@@ -3042,7 +3008,6 @@ def test_red_zone_webhook_sent_after_final_timestamped_snapshot(
         webhook_url="https://discord.com/api/webhooks/123/abc",
         dwell_seconds=15.0,
         min_track_frames=1,
-        alpr_enabled=False,
         ha_enabled=False,
     )
     db = Database(settings.db_path)
@@ -3375,7 +3340,6 @@ def test_snapshots_only_draw_offending_subject_box_without_zones_lines_heatmap_o
 
     settings = Settings(
         data_dir=str(tmp_path / "data"),
-        alpr_enabled=False,
         ha_enabled=False,
         webhook_url="",
         preview_max_width=960,
@@ -3667,7 +3631,6 @@ def test_reset_counts_and_daily_report_clear_violations_and_snapshots(
     # Part A: POST /api/stats/reset flushes pending red-zone webhook first, then clears DB & snapshot files
     settings_a = Settings(
         data_dir=str(tmp_path / "data_a"),
-        alpr_enabled=False,
         ha_enabled=False,
         webhook_url="https://discord.com/api/webhooks/123/abc",
         preview_max_width=640,
@@ -4032,7 +3995,6 @@ def test_discord_daily_forum_threads_and_midnight_report(
 
     settings = Settings(
         data_dir=str(tmp_path / "data"),
-        alpr_enabled=False,
         ha_enabled=False,
         webhook_url="https://discord.com/api/webhooks/777/tok",
         discord_daily_threads=True,

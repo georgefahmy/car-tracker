@@ -522,19 +522,6 @@ h1, h2, h3 { text-wrap: balance; }
 .violation-meta { font-size: 0.82rem; line-height: 1.35; }
 .violation-title { font-weight: 600; color: #fca5a5; }
 .violation-title.is-person { color: #d8b4fe; }
-.plate-badge {
-  display: inline-block;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-weight: 700;
-  letter-spacing: 0.06em;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: #fef08a;
-  color: #0f172a;
-  border: 1px solid #eab308;
-  font-size: 0.76rem;
-  margin-top: 2px;
-}
 
 /* Modals & Dialogs */
 dialog:modal {
@@ -731,11 +718,6 @@ dialog.modal-settings {
     padding: 8px 10px;
     font-size: 1rem;
   }
-}
-.toggle-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
 }
 .toggle-tile {
   display: flex;
@@ -996,7 +978,6 @@ dialog.modal-confirm {
   .alerts-inline-grid,
   .ha-inline-grid,
   .input-action-row,
-  .toggle-grid,
   .emergency-subgrid {
     grid-template-columns: 1fr;
   }

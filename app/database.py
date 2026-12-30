@@ -57,7 +57,6 @@ class ViolationRecord(BaseModel):
     flagged_at: str
     dwell_seconds: float
     snapshot_filename: str
-    license_plate: str = ""
 
 
 class Database:
@@ -95,8 +94,7 @@ class Database:
                     started_at TEXT NOT NULL,
                     flagged_at TEXT NOT NULL,
                     dwell_seconds REAL NOT NULL,
-                    snapshot_filename TEXT NOT NULL,
-                    license_plate TEXT NOT NULL DEFAULT ''
+                    snapshot_filename TEXT NOT NULL
                 );
 
                 CREATE TABLE IF NOT EXISTS stats_state (
@@ -143,10 +141,6 @@ class Database:
             cols = {row[1] for row in cur.fetchall()}
             if "zone_type" not in cols:
                 cur.execute("ALTER TABLE zones ADD COLUMN zone_type TEXT NOT NULL DEFAULT 'red_zone'")
-            cur.execute("PRAGMA table_info(violations)")
-            vcols = {row[1] for row in cur.fetchall()}
-            if "license_plate" not in vcols:
-                cur.execute("ALTER TABLE violations ADD COLUMN license_plate TEXT NOT NULL DEFAULT ''")
             cur.execute("PRAGMA table_info(stats_state)")
             scols = {row[1] for row in cur.fetchall()}
             if "person_alerts" not in scols:
@@ -283,7 +277,6 @@ class Database:
         flagged_at: str,
         dwell_seconds: float,
         snapshot_filename: str,
-        license_plate: str = "",
     ) -> ViolationRecord:
         with self._lock:
             cur = self._conn.cursor()
@@ -291,8 +284,8 @@ class Database:
                 """
                 INSERT INTO violations (
                     track_id, zone_id, zone_name, vehicle_class,
-                    started_at, flagged_at, dwell_seconds, snapshot_filename, license_plate
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    started_at, flagged_at, dwell_seconds, snapshot_filename
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     track_id,
@@ -303,7 +296,6 @@ class Database:
                     flagged_at,
                     dwell_seconds,
                     snapshot_filename,
-                    license_plate,
                 ),
             )
             self._conn.commit()
@@ -318,7 +310,6 @@ class Database:
             flagged_at=flagged_at,
             dwell_seconds=dwell_seconds,
             snapshot_filename=snapshot_filename,
-            license_plate=license_plate,
         )
 
     def update_violation_dwell(
@@ -327,17 +318,13 @@ class Database:
         dwell_seconds: float,
         *,
         flagged_at: str | None = None,
-        license_plate: str | None = None,
     ) -> None:
-        """Update the recorded parked duration (and optional latest timestamp/plate) for an existing violation."""
+        """Update the recorded parked duration (and optional latest timestamp) for an existing violation."""
         sets = ["dwell_seconds = ?"]
         params: list[Any] = [round(float(dwell_seconds), 1)]
         if flagged_at is not None and flagged_at.strip():
             sets.append("flagged_at = ?")
             params.append(flagged_at.strip())
-        if license_plate is not None and license_plate.strip():
-            sets.append("license_plate = ?")
-            params.append(license_plate.strip())
         params.append(int(violation_id))
         with self._lock:
             self._conn.execute(
@@ -351,7 +338,7 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT id, track_id, zone_id, zone_name, vehicle_class,
-                       started_at, flagged_at, dwell_seconds, snapshot_filename, license_plate
+                       started_at, flagged_at, dwell_seconds, snapshot_filename
                 FROM violations
                 ORDER BY id DESC
                 LIMIT ? OFFSET ?
@@ -533,7 +520,7 @@ class Database:
             ).fetchall()
             violation_rows = self._conn.execute(
                 """
-                SELECT zone_name, vehicle_class, flagged_at, dwell_seconds, license_plate
+                SELECT zone_name, vehicle_class, flagged_at, dwell_seconds
                 FROM violations
                 ORDER BY id DESC
                 LIMIT 500

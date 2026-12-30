@@ -159,9 +159,9 @@ def create_app(settings: Settings | None = None, start_worker: bool = True) -> F
         rows = db.get_violations(limit=5000, offset=0)
         buf = io.StringIO()
         writer = csv.writer(buf)
-        writer.writerow(["id", "flagged_at", "started_at", "dwell_seconds", "zone_name", "vehicle_class", "license_plate", "track_id", "snapshot_filename"])
+        writer.writerow(["id", "flagged_at", "started_at", "dwell_seconds", "zone_name", "vehicle_class", "track_id", "snapshot_filename"])
         for r in rows:
-            writer.writerow([r.id, r.flagged_at, r.started_at, r.dwell_seconds, r.zone_name, r.vehicle_class, r.license_plate, r.track_id, r.snapshot_filename])
+            writer.writerow([r.id, r.flagged_at, r.started_at, r.dwell_seconds, r.zone_name, r.vehicle_class, r.track_id, r.snapshot_filename])
         return Response(
             content=buf.getvalue(),
             media_type="text/csv",

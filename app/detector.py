@@ -3342,8 +3342,6 @@ def annotate_frame(
             label = f"#{det.track_id} {det.class_name}"
         if det.is_vehicle and st.get("speed_mph") is not None:
             label = f"{label} | {st['speed_mph']:.0f} mph"
-        if det.is_vehicle and st.get("license_plate"):
-            label = f"{label} [{st['license_plate']}]"
 
         cv2.rectangle(out, (x1, y1), (x2, y2), color, box_thick)
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, text_thick)

@@ -111,7 +111,6 @@ class HomeAssistantPublisher:
         """Build mobile_app sensor & binary_sensor definitions attached to Device 'Car Tracker'."""
         last_speed = payload.get("last_speed_mph")
         avg_speed = payload.get("avg_speed_mph")
-        last_plate = str(payload.get("last_plate") or "").strip()
         red_zone_occupied = bool(payload.get("red_zone_occupied", False))
 
         # Entity names intentionally combine with Device 'Car Tracker' (has_entity_name=True)
@@ -192,17 +191,6 @@ class HomeAssistantPublisher:
                 },
             },
             {
-                "type": "sensor",
-                "unique_id": "last_plate",
-                "name": "Last Plate",
-                "state": last_plate if last_plate else "none",
-                "icon": "mdi:card-text-outline",
-                "attributes": {
-                    "confidence": payload.get("last_plate_confidence", 0.0),
-                    "updated_at": payload.get("last_plate_updated_at", ""),
-                },
-            },
-            {
                 "type": "binary_sensor",
                 "unique_id": "red_zone_occupied",
                 "name": "Red Zone Occupied",
@@ -235,7 +223,6 @@ class HomeAssistantPublisher:
         """Convert live tracker state dict into legacy /api/states payloads (fallback only)."""
         last_speed = payload.get("last_speed_mph")
         avg_speed = payload.get("avg_speed_mph")
-        last_plate = str(payload.get("last_plate") or "").strip()
         red_zone_occupied = bool(payload.get("red_zone_occupied", False))
 
         return [
@@ -317,18 +304,6 @@ class HomeAssistantPublisher:
                         "state_class": "total",
                         "icon": "mdi:car-brake-alert",
                         "last_violation": payload.get("last_violation"),
-                    },
-                },
-            ),
-            (
-                "sensor.car_tracker_last_plate",
-                {
-                    "state": last_plate if last_plate else "none",
-                    "attributes": {
-                        "friendly_name": "Car Tracker Last License Plate",
-                        "icon": "mdi:card-text-outline",
-                        "confidence": payload.get("last_plate_confidence", 0.0),
-                        "updated_at": payload.get("last_plate_updated_at", ""),
                     },
                 },
             ),
@@ -579,12 +554,6 @@ class HomeAssistantPublisher:
                         "type": "config/entity_registry/update",
                         "entity_id": "sensor.car_tracker_avg_speed",
                         "name": "Average Speed",
-                    },
-                    {
-                        "id": 3,
-                        "type": "config/entity_registry/update",
-                        "entity_id": "sensor.car_tracker_last_plate",
-                        "name": "Last License Plate",
                     },
                 ]
                 for msg in updates:

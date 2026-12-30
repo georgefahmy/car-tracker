@@ -47,7 +47,6 @@ class Settings(BaseSettings):
     annotation_scale: float = 1.0
     speed_capture_enabled: bool = True
     speed_limit_mph: float = 25.0
-    alpr_enabled: bool = True
     person_zone_enabled: bool = True
     person_zone_start_time: str = "00:00"
     person_zone_end_time: str = "05:00"
@@ -112,7 +111,6 @@ class RuntimeConfig(BaseModel):
     annotation_scale: float = Field(default=1.0, ge=0.4, le=3.0)
     speed_capture_enabled: bool = True
     speed_limit_mph: float = Field(default=25.0, ge=1.0, le=150.0)
-    alpr_enabled: bool = True
     person_zone_enabled: bool = True
     person_zone_start_time: str = "00:00"
     person_zone_end_time: str = "05:00"
@@ -160,7 +158,6 @@ class RuntimeConfig(BaseModel):
             annotation_scale=s.annotation_scale,
             speed_capture_enabled=s.speed_capture_enabled,
             speed_limit_mph=s.speed_limit_mph,
-            alpr_enabled=s.alpr_enabled,
             person_zone_enabled=s.person_zone_enabled,
             person_zone_start_time=s.person_zone_start_time,
             person_zone_end_time=s.person_zone_end_time,

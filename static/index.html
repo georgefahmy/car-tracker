@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Car Tracker & Red-Zone Monitor</title>
-  <link rel="icon" type="image/png" href="static/icon.png?v=34" />
-  <link rel="stylesheet" href="static/styles.css?v=34" />
+  <link rel="icon" type="image/png" href="static/icon.png?v=35" />
+  <link rel="stylesheet" href="static/styles.css?v=35" />
 </head>
 <body>
   <header class="topbar">
@@ -150,7 +150,7 @@
             </div>
           </div>
           <search class="violations-search">
-            <input type="search" id="violationFilter" name="violation_filter" aria-label="Filter violations by plate, zone, or vehicle" placeholder="Filter by plate, zone, or vehicle..." autocorrect="off" autocapitalize="none" spellcheck="false" />
+            <input type="search" id="violationFilter" name="violation_filter" aria-label="Filter violations by zone or vehicle" placeholder="Filter by zone or vehicle..." autocorrect="off" autocapitalize="none" spellcheck="false" />
           </search>
           <div id="violationsList" class="violations-list">
             <p class="muted">No violations or alerts recorded yet.</p>
@@ -221,7 +221,7 @@
                 <div class="field-label-row">
                   <label for="cfg-nvr_stream_type">Stream Quality</label>
                   <button type="button" class="help-tip-btn" interestfor="tip-nvr_stream_type" popovertarget="tip-nvr_stream_type" popovertargetaction="show" aria-label="More about Stream Quality">?</button>
-                  <div id="tip-nvr_stream_type" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Main Stream delivers full 4K/5MP detail for distant curbs and license plates; Sub Stream (640x360) minimizes bandwidth and CPU load.</div></div>
+                  <div id="tip-nvr_stream_type" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Main Stream delivers full 4K/5MP detail for distant curbs and smaller vehicles; Sub Stream (640x360) minimizes bandwidth and CPU load.</div></div>
                 </div>
                 <select id="cfg-nvr_stream_type" name="nvr_stream_type">
                   <option value="main">Main Stream (4K / High-Res)</option>
@@ -392,22 +392,12 @@
                 <input id="cfg-speed_limit_mph" type="number" name="speed_limit_mph" step="1" min="1" max="150" required />
               </div>
             </div>
-            <div class="toggle-grid">
-              <div class="toggle-tile">
-                <div class="toggle-head">
-                  <input id="cfg-speed_capture_enabled" type="checkbox" name="speed_capture_enabled" />
-                  <label for="cfg-speed_capture_enabled">Speeding Snapshots</label>
-                  <button type="button" class="help-tip-btn" interestfor="tip-speed_capture_enabled" popovertarget="tip-speed_capture_enabled" popovertargetaction="show" aria-label="More about Speeding Snapshots and Alerts">?</button>
-                  <div id="tip-speed_capture_enabled" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Captures a high-resolution annotated snapshot, logs a violation, and sends optional webhook/HA events whenever a vehicle exceeds the Speed Limit.</div></div>
-                </div>
-              </div>
-              <div class="toggle-tile">
-                <div class="toggle-head">
-                  <input id="cfg-alpr_enabled" type="checkbox" name="alpr_enabled" />
-                  <label for="cfg-alpr_enabled">License Plate OCR</label>
-                  <button type="button" class="help-tip-btn" interestfor="tip-alpr_enabled" popovertarget="tip-alpr_enabled" popovertargetaction="show" aria-label="More about License Plate OCR">?</button>
-                  <div id="tip-alpr_enabled" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Runs local RapidOCR license plate recognition on demand when a Red-Zone or Speeding snapshot is saved (0% continuous stream CPU cost).</div></div>
-                </div>
+            <div class="toggle-tile">
+              <div class="toggle-head">
+                <input id="cfg-speed_capture_enabled" type="checkbox" name="speed_capture_enabled" />
+                <label for="cfg-speed_capture_enabled">Speeding Snapshots</label>
+                <button type="button" class="help-tip-btn" interestfor="tip-speed_capture_enabled" popovertarget="tip-speed_capture_enabled" popovertargetaction="show" aria-label="More about Speeding Snapshots and Alerts">?</button>
+                <div id="tip-speed_capture_enabled" class="setting-tooltip" popover="hint"><div class="setting-tooltip-inner">Captures a high-resolution annotated snapshot, logs a violation, and sends optional webhook/HA events whenever a vehicle exceeds the Speed Limit.</div></div>
               </div>
             </div>
             <div class="emergency-group">
@@ -659,6 +649,6 @@
     </form>
   </dialog>
 
-  <script src="static/app.js?v=34"></script>
+  <script src="static/app.js?v=35"></script>
 </body>
 </html>

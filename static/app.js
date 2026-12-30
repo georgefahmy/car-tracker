@@ -1862,8 +1862,7 @@ function violationImageUrl(v) {
 }
 
 function formatSnapshotTitle(v) {
-  const plateSuffix = v.license_plate ? ` [${v.license_plate}]` : "";
-  const base = `${v.vehicle_class.toUpperCase()} #${v.track_id}${plateSuffix} — ${v.zone_name}`;
+  const base = `${v.vehicle_class.toUpperCase()} #${v.track_id} — ${v.zone_name}`;
   return v.zone_id === "speeding" ? base : `${base} (${formatDurationSeconds(v.dwell_seconds)})`;
 }
 
@@ -1874,7 +1873,7 @@ function renderViolationsList() {
 
   const filtered = query
     ? lastViolationItems.filter((v) => {
-        const hay = `${v.license_plate || ""} ${v.zone_name || ""} ${v.vehicle_class || ""} #${v.track_id}`.toLowerCase();
+        const hay = `${v.zone_name || ""} ${v.vehicle_class || ""} #${v.track_id}`.toLowerCase();
         return hay.includes(query);
       })
     : lastViolationItems;
@@ -1906,15 +1905,11 @@ function renderViolationsList() {
     } else {
       detailLine = `Parked: ${escapeHtml(formatDurationSeconds(v.dwell_seconds))}`;
     }
-    const plateBadge = v.license_plate
-      ? `<div class="plate-badge">🪪 ${escapeHtml(v.license_plate)}</div>`
-      : "";
     const imgUrl = violationImageUrl(v);
     card.innerHTML = `
       <img src="${imgUrl}" alt="Snapshot" width="96" height="60" loading="lazy" />
       <div class="violation-meta">
         <div class="violation-title${isPersonAlert ? " is-person" : ""}">${escapeHtml(v.vehicle_class.toUpperCase())} #${v.track_id} • ${escapeHtml(v.zone_name)}</div>
-        ${plateBadge}
         <div class="muted">${detailLine}</div>
         <div class="muted">${escapeHtml(timeStr)}</div>
       </div>
@@ -1946,7 +1941,7 @@ async function refreshViolations() {
     const res = await fetch("api/violations?limit=30");
     const items = await res.json();
     const sig = JSON.stringify(
-      items.map((v) => [v.id, v.dwell_seconds, v.flagged_at, v.license_plate, v.snapshot_filename])
+      items.map((v) => [v.id, v.dwell_seconds, v.flagged_at, v.snapshot_filename])
     );
     if (sig === lastViolationsSignature) return;
     lastViolationsSignature = sig;
@@ -2340,7 +2335,6 @@ function formToPayload() {
     annotation_scale: Number(fd.get("annotation_scale")),
     speed_capture_enabled: Boolean(settingsForm.elements["speed_capture_enabled"]?.checked),
     speed_limit_mph: Number(fd.get("speed_limit_mph")) || 25,
-    alpr_enabled: Boolean(settingsForm.elements["alpr_enabled"]?.checked),
     person_zone_enabled: Boolean(settingsForm.elements["person_zone_enabled"]?.checked),
     person_zone_start_time: fd.get("person_zone_start_time") || "00:00",
     person_zone_end_time: fd.get("person_zone_end_time") || "05:00",

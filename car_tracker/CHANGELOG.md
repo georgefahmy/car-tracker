@@ -1,5 +1,8 @@
 # Changelog
 
+## 1.0.43
+- **Removed License Plate Recognition (ALPR / RapidOCR)**: Removed `app/alpr.py`, the `rapidocr-onnxruntime` dependency, the **License Plate OCR** setting, plate badges/filtering in Violations & Alerts, plate suffixes on snapshots/Discord alerts/CSV exports, and `sensor.car_tracker_last_plate` while remaining backward-compatible with existing SQLite databases (`tracker.db`).
+
 ## 1.0.42
 - **Automatic Recovery from Overnight Stream Freezes**: Added end-to-end FFmpeg socket timeouts (`-timeout` for RTSP, `-rw_timeout` for RTMP/HTTP), bounded `select()` pipe read timeouts in `_FFmpegVAAPICapture`, and OpenCV `CAP_PROP_OPEN_TIMEOUT_MSEC` / `CAP_PROP_READ_TIMEOUT_MSEC` network timeouts so half-open TCP connections after NVR reboots (e.g. 2:00 AM maintenance) cannot hang the capture thread forever.
 - **Stale-Frame Watchdog & Crash-Safe Worker Loops**: Added a 20-second stale-frame watchdog in both the primary RTSP/RTMP loop and HTTP Snap fallback (`reconnect_count` + `last_frame_age_sec` telemetry), `try/except/finally` guards around reader, preview, and outer worker threads, and clean subprocess termination before closing pipes on release.

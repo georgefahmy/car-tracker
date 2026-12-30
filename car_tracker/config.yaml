@@ -1,7 +1,7 @@
 name: Car & Red-Zone Tracker
-version: "1.0.42"
+version: "1.0.43"
 slug: car_tracker
-description: Real-time YOLO vehicle & person tracker, red-zone parking & speeding detector with on-demand ALPR, native Home Assistant entities, and ONNX/iGPU acceleration.
+description: Real-time YOLO vehicle & person tracker, red-zone parking & speeding detector with native Home Assistant entities and ONNX/iGPU acceleration.
 url: https://github.com/georgefahmy/car-tracker
 arch:
   - amd64
